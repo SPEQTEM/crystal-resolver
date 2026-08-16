@@ -2,11 +2,13 @@
 
 A small collection of deterministic, composable crystallography tools for materials-science workflows.
 
-The project started as a provenance-preserving crystal-structure resolver and now contains three deliberately separate capabilities:
+The project started as a provenance-preserving crystal-structure resolver and now contains deliberately separate capabilities:
 
 1. **Structure resolution** — discover candidate structures through OPTIMADE, canonicalize COD records, and group independent reports into structural families.
-2. **Reciprocal-space peak detection** — find and calibrate peaks from a TEM image FFT or diffraction pattern, with Friedel-pair filtering and beam-stop-aware handling.
+2. **Reciprocal-space peak detection** — find and calibrate discrete peaks from a TEM image FFT or diffraction pattern, with Friedel-pair filtering and beam-stop-aware handling.
 3. **Phase / zone-axis indexing** — compare calibrated reciprocal vectors against one or more candidate structural families and return one or more geometric phase/orientation hypotheses.
+4. **Powder-ring detection** — center and radially integrate fine-powder diffraction/FFT images where individual reciprocal-space spots are not resolved.
+5. **Powder phase indexing** — match calibrated ring positions against one or more candidate structural families, including multi-phase mixtures.
 
 The tools can be used independently. They are not intended to become a monolithic diffraction-analysis suite.
 
@@ -34,8 +36,6 @@ distinct structural families
 ```
 
 COD canonicalization and structural-family matching are intentionally separate. Database aliases or superseded entries are collapsed before `StructureMatcher`, so repeated database records do not masquerade as independent experimental confirmation.
-
-Example:
 
 ```python
 from crystal_resolver import CrystalStructureResolver
@@ -73,7 +73,7 @@ from crystal_resolver.tools import index_zone_axes
 
 indexing = index_zone_axes(
     peaks,
-    result.families,  # one or many StructureFamily objects
+    result.families,
 )
 
 for solution in indexing.solutions:
@@ -83,6 +83,46 @@ for solution in indexing.solutions:
 Two non-collinear measured reciprocal vectors are used only to generate `(hkl1, hkl2, [uvw])` hypotheses. Each hypothesis is then tested against all measured reciprocal-vector groups. The selector can retain several solutions, including different phases, different orientations of the same phase, or both.
 
 The first implementation is deliberately geometric. Diffraction/FFT intensities are not treated as kinematic or dynamical structure-factor evidence.
+
+## Powder-ring detection
+
+Fine powders may produce continuous rings rather than identifiable reciprocal-space spots. These are handled by a separate detector:
+
+```python
+from crystal_resolver.tools import detect_powder_rings
+
+rings = detect_powder_rings(
+    image,
+    "DP",
+    pixel_size=0.005,  # Å^-1 / pixel
+    mask=beam_stop_mask,
+)
+
+for ring in rings.rings:
+    print(ring.q, ring.d_angstrom, ring.angular_coverage)
+```
+
+The powder detector does not call the spot detector. In DP mode it estimates the diffraction center by searching for the center that makes the azimuthally integrated radial profile maximally sharp. A supplied mask marks inaccessible pixels such as the beam stop; masked sectors simply do not contribute to radial integration.
+
+Detected 1-D radial maxima are retained as powder rings only when the signal covers a configurable fraction of the observable circumference. This prevents a few isolated crystalline spots from being treated automatically as a continuous powder ring.
+
+For `TEM` input, the FFT origin is exact and the same Å/pixel real-space calibration convention used by `detect_reciprocal_peaks` is applied.
+
+## Powder phase indexing
+
+```python
+from crystal_resolver.tools import index_powder_pattern
+
+powder_indexing = index_powder_pattern(
+    rings,
+    result.families,
+)
+
+for solution in powder_indexing.solutions:
+    print(solution.phase_label, solution.support_rings)
+```
+
+Powder indexing uses ring positions as the primary evidence and may select several phases when they explain complementary rings. Pymatgen's powder diffraction machinery is used only to generate allowed `d`/`hkl` families; X-ray intensities are deliberately ignored.
 
 ## Installation
 
@@ -108,7 +148,7 @@ jupyter lab notebooks/debug_pipeline.ipynb
 
 ## Debug notebook
 
-`notebooks/debug_pipeline.ipynb` exposes the complete chain and all important intermediate objects:
+`notebooks/debug_pipeline.ipynb` exposes the single-crystal chain and its important intermediate objects:
 
 ```text
 formula
@@ -126,7 +166,7 @@ phase / zone-axis hypotheses
 selected multi-phase / multi-orientation interpretation
 ```
 
-Set `IMAGE_PATH=None` to generate a simple synthetic diffraction pattern from the first resolved structural family. This allows the software chain to be exercised before introducing microscope data. The notebook also plots accepted/rejected peaks and prints the wider hypothesis list for ambiguity debugging.
+Set `IMAGE_PATH=None` to generate a simple synthetic diffraction pattern from the first resolved structural family. This allows the software chain to be exercised before introducing microscope data.
 
 ## CLI
 
@@ -140,4 +180,4 @@ It emits a compact JSON representation of the resolved structural families.
 
 ## Status
 
-Prototype implementation. The architecture, COD canonicalization, reciprocal-peak detector, calibration, and geometric multi-phase zone-axis indexer are implemented with synthetic tests. The numerical tolerances and provider behavior still require validation against real database queries and microscope data before they should be treated as stable scientific defaults.
+Prototype implementation. Structure resolution, reciprocal-peak detection, geometric zone-axis indexing, powder-ring detection, and multi-phase powder indexing are implemented with synthetic tests. Numerical tolerances, provider behavior, center-search performance, and detector behavior still require validation against real database queries and microscope data before they should be treated as stable scientific defaults.
