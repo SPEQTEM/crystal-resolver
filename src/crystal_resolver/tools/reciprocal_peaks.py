@@ -8,14 +8,16 @@ from scipy import ndimage
 
 ImageKind = Literal["TEM", "DP"]
 FriedelStatus = Literal["matched", "occluded", "unpaired"]
+PixelSize = float | tuple[float, float]
 
 
 @dataclass(slots=True)
 class ReciprocalPeak:
     """One detected reciprocal-space maximum.
 
-    Coordinates are expressed in detector/FFT pixels. Calibration to reciprocal units is
-    intentionally a separate concern.
+    Pixel coordinates are always retained. When ``pixel_size`` is supplied to
+    :func:`detect_reciprocal_peaks`, ``qx``, ``qy`` and ``q`` are populated in inverse
+    angstrom (Å⁻¹).
     """
 
     x: float
@@ -26,6 +28,9 @@ class ReciprocalPeak:
     dy: float
     radius: float
     angle_rad: float
+    qx: float | None = None
+    qy: float | None = None
+    q: float | None = None
     friedel_status: FriedelStatus = "unpaired"
     friedel_partner: int | None = None
 
@@ -40,6 +45,8 @@ class PeakDetectionResult:
     peaks: list[ReciprocalPeak]
     rejected_peaks: list[ReciprocalPeak]
     beam_stop_mask: np.ndarray | None = None
+    pixel_size_xy: tuple[float, float] | None = None
+    reciprocal_unit: str | None = None
 
 
 def _validate_image(image: np.ndarray) -> np.ndarray:
@@ -56,6 +63,20 @@ def _validate_image(image: np.ndarray) -> np.ndarray:
         data = data.copy()
         data[~finite] = np.nanmedian(data[finite])
     return data
+
+
+def _normalize_pixel_size(pixel_size: PixelSize | None) -> tuple[float, float] | None:
+    if pixel_size is None:
+        return None
+    if np.isscalar(pixel_size):
+        sx = sy = float(pixel_size)
+    else:
+        if len(pixel_size) != 2:
+            raise ValueError("pixel_size must be a scalar or an (x, y) pair")
+        sx, sy = float(pixel_size[0]), float(pixel_size[1])
+    if not np.isfinite(sx) or not np.isfinite(sy) or sx <= 0 or sy <= 0:
+        raise ValueError("pixel_size values must be finite and positive")
+    return sx, sy
 
 
 def _prepare_analysis_image(
@@ -356,6 +377,31 @@ def _update_relative_coordinates(
         peak.angle_rad = float(np.arctan2(peak.dy, peak.dx))
 
 
+def _apply_reciprocal_calibration(
+    peaks: list[ReciprocalPeak],
+    *,
+    image_kind: ImageKind,
+    image_shape: tuple[int, int],
+    pixel_size_xy: tuple[float, float] | None,
+) -> None:
+    if pixel_size_xy is None:
+        return
+
+    sx, sy = pixel_size_xy
+    h, w = image_shape
+    for peak in peaks:
+        if image_kind == "TEM":
+            # sx/sy are real-space sampling in Å/pixel. One FFT pixel therefore spans
+            # 1/(N * sampling) in reciprocal space.
+            peak.qx = peak.dx / (w * sx)
+            peak.qy = peak.dy / (h * sy)
+        else:
+            # For DP, sx/sy are already reciprocal-space sampling in Å⁻¹/pixel.
+            peak.qx = peak.dx * sx
+            peak.qy = peak.dy * sy
+        peak.q = float(np.hypot(peak.qx, peak.qy))
+
+
 def _assign_partner_indices(
     peaks: list[ReciprocalPeak],
     *,
@@ -383,6 +429,7 @@ def detect_reciprocal_peaks(
     image: np.ndarray,
     image_kind: str,
     *,
+    pixel_size: PixelSize | None = None,
     center_xy: tuple[float, float] | None = None,
     beam_stop_mask: np.ndarray | None = None,
     infer_beam_stop: bool = True,
@@ -403,6 +450,11 @@ def detect_reciprocal_peaks(
         the input is interpreted directly as a diffraction pattern.
     image_kind
         ``"TEM"`` or ``"DP"`` (case-insensitive).
+    pixel_size
+        Optional scalar or ``(x, y)`` sampling used to calibrate the returned peaks. In
+        ``TEM`` mode it is the real-space image sampling in Å/pixel. In ``DP`` mode it is
+        the reciprocal-space sampling in Å⁻¹/pixel. When supplied, every returned peak has
+        ``qx``, ``qy`` and ``q`` populated in Å⁻¹.
     center_xy
         Optional known diffraction center in pixel coordinates. For TEM FFTs the Fourier
         origin is exact and this argument is ignored.
@@ -417,8 +469,8 @@ def detect_reciprocal_peaks(
     Notes
     -----
     Friedel validation is intentionally tri-state: ``matched``, ``occluded`` or ``unpaired``.
-    Only the last state is rejected. Peak calibration to reciprocal units is kept separate
-    from this detector.
+    Only the last state is rejected. Pixel coordinates are always retained even when
+    reciprocal calibration is supplied.
     """
 
     data = _validate_image(image)
@@ -426,6 +478,7 @@ def detect_reciprocal_peaks(
     if kind not in {"TEM", "DP"}:
         raise ValueError("image_kind must be 'TEM' or 'DP'")
     typed_kind: ImageKind = kind  # type: ignore[assignment]
+    pixel_size_xy = _normalize_pixel_size(pixel_size)
 
     analysis, default_center, center_source = _prepare_analysis_image(data, typed_kind)
     response, maxima = _candidate_maxima(
@@ -468,6 +521,18 @@ def detect_reciprocal_peaks(
     )
     _update_relative_coordinates(kept, center)
     _update_relative_coordinates(rejected, center)
+    _apply_reciprocal_calibration(
+        kept,
+        image_kind=typed_kind,
+        image_shape=analysis.shape,
+        pixel_size_xy=pixel_size_xy,
+    )
+    _apply_reciprocal_calibration(
+        rejected,
+        image_kind=typed_kind,
+        image_shape=analysis.shape,
+        pixel_size_xy=pixel_size_xy,
+    )
 
     kept.sort(key=lambda p: p.response, reverse=True)
     rejected.sort(key=lambda p: p.response, reverse=True)
@@ -480,4 +545,6 @@ def detect_reciprocal_peaks(
         peaks=kept,
         rejected_peaks=rejected,
         beam_stop_mask=effective_mask,
+        pixel_size_xy=pixel_size_xy,
+        reciprocal_unit="1/angstrom" if pixel_size_xy is not None else None,
     )
