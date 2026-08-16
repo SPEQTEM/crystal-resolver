@@ -27,6 +27,27 @@ def test_tem_image_is_fft_transformed_and_friedel_filtered():
     assert all(peak.friedel_status == "matched" for peak in result.peaks)
 
 
+def test_tem_pixel_size_calibrates_fft_peaks():
+    n = 96
+    pixel_size_angstrom = 0.5
+    yy, xx = np.mgrid[:n, :n]
+    image = np.cos(2 * np.pi * 7 * xx / n) + 0.8 * np.cos(2 * np.pi * 11 * yy / n)
+
+    result = detect_reciprocal_peaks(
+        image,
+        "TEM",
+        pixel_size=pixel_size_angstrom,
+        threshold_sigma=3.0,
+        min_distance_px=3,
+        friedel_tolerance_px=2.0,
+    )
+
+    expected = [7 / (n * pixel_size_angstrom), 11 / (n * pixel_size_angstrom)]
+    measured = [peak.q for peak in result.peaks if peak.q is not None]
+    assert result.reciprocal_unit == "1/angstrom"
+    assert all(any(abs(q - target) < 0.01 for q in measured) for target in expected)
+
+
 def test_dp_center_is_recovered_from_friedel_pairs():
     image = np.zeros((96, 96), dtype=float)
     center = np.array([51.0, 43.0])
@@ -48,6 +69,31 @@ def test_dp_center_is_recovered_from_friedel_pairs():
     assert np.linalg.norm(np.asarray(result.center_xy) - center) < 1.0
     assert len(result.peaks) >= 6
     assert all(peak.friedel_status == "matched" for peak in result.peaks)
+
+
+def test_dp_pixel_size_calibrates_peaks():
+    image = np.zeros((96, 96), dtype=float)
+    center = (48.0, 48.0)
+    reciprocal_pixel_size = 0.02
+    _gaussian_spot(image, 62, 51, amplitude=120)
+    _gaussian_spot(image, 34, 45, amplitude=110)
+
+    result = detect_reciprocal_peaks(
+        image,
+        "DP",
+        pixel_size=reciprocal_pixel_size,
+        center_xy=center,
+        infer_beam_stop=False,
+        threshold_sigma=2.5,
+        friedel_tolerance_px=2.0,
+    )
+
+    expected_q = np.hypot(14, 3) * reciprocal_pixel_size
+    assert result.pixel_size_xy == (reciprocal_pixel_size, reciprocal_pixel_size)
+    assert result.reciprocal_unit == "1/angstrom"
+    assert len(result.peaks) >= 2
+    assert all(peak.q is not None for peak in result.peaks)
+    assert any(abs(peak.q - expected_q) < 0.02 for peak in result.peaks)
 
 
 def test_unpaired_spurious_dp_peak_is_rejected():
