@@ -42,6 +42,7 @@ def _ring_result(q_values):
         center_source="provided",
         rings=rings,
         radial_coordinate_px=np.array([], dtype=float),
+        radial_coordinate_q=np.array([], dtype=float),
         radial_profile=np.array([], dtype=float),
         radial_background=np.array([], dtype=float),
         radial_residual=np.array([], dtype=float),
@@ -78,6 +79,7 @@ def test_detects_rings_and_recovers_shifted_dp_center_with_mask():
 
     assert result.center_source == "radial_sharpness"
     assert np.linalg.norm(np.asarray(result.center_xy) - center) < 1.0
+    assert result.radial_coordinate_q is not None
     assert len(result.rings) >= 3
     q_values = np.array([ring.q for ring in result.rings if ring.q is not None])
     for expected in (0.14, 0.23, 0.32):
