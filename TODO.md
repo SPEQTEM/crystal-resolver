@@ -23,9 +23,10 @@ This file is the shared continuity point between development discussions and loc
 - [ ] Create/activate a virtual environment and install `.[dev,notebook]` dependencies.
 - [ ] Run the complete test suite with real `pymatgen` and `optimade` installed.
 - [ ] Open `notebooks/debug_pipeline.ipynb` and execute the synthetic end-to-end path top to bottom.
+- [ ] Open `notebooks/debug_powder.ipynb` and execute the synthetic powder path top to bottom.
 - [ ] Fix any API/version mismatches exposed by the live environment.
 - [ ] Run the first end-to-end OPTIMADE query against real providers.
-- [ ] Replace the synthetic image in the notebook with one real calibrated DP and one real HRTEM image.
+- [ ] Replace the synthetic images in the notebooks with representative real calibrated data.
 - [ ] Use a formula with many independent refinements and inspect counts at each stage:
   - raw OPTIMADE hits;
   - usable hits after status filtering;
@@ -108,6 +109,39 @@ Validation / refinement:
 - [ ] If pair enumeration becomes expensive, add q-binning/indexing before considering a fundamentally different algorithm.
 - [ ] Consider optional systematic-absence / electron-scattering plausibility filtering only after the geometry-only indexer is validated.
 
+## Powder diffraction tools
+
+Implemented as the independent utilities `crystal_resolver.tools.detect_powder_rings` and `crystal_resolver.tools.index_powder_pattern`.
+
+Design invariants:
+
+- Powder diffraction is conceptually separate from discrete-spot diffraction; do not route powder data through `detect_reciprocal_peaks`.
+- Accept both `TEM` and `DP` images with the same calibration convention as the spot detector.
+- In TEM mode the FFT origin is exact; in DP mode estimate the center from circular/radial symmetry.
+- Optimize the DP center by maximizing radial-profile sharpness, using a bounded/downsampled search so cost remains predictable on large detector frames.
+- Treat beam-stop/detector masks as missing angular sectors. Masked pixels do not contribute to radial integration and do not invalidate a ring.
+- Detect rings from the 1-D radial profile with SciPy peak finding after smooth-background removal.
+- Require a minimum angular coverage so a few isolated spots at one radius are not automatically classified as a powder ring.
+- Preserve ring position, `q`, `d`, width, prominence, and angular coverage.
+- Powder indexing accepts one or more `StructureFamily` or `pymatgen.Structure` candidates.
+- Match primarily by ring position. Use pymatgen powder diffraction only to generate allowed `d`/`hkl` families; ignore X-ray intensities.
+- Allow several selected phase hypotheses when they explain complementary observed rings.
+- Keep unmatched rings explicit rather than forcing a phase assignment.
+
+Validation / refinement:
+
+- [ ] Run `tests/test_powder.py` locally with the real dependency stack.
+- [ ] Execute `notebooks/debug_powder.ipynb` on the synthetic path.
+- [ ] Validate center recovery on real powder DPs with visible beam, saturated beam, and beam stop.
+- [ ] Benchmark center-search runtime on 1k/2k/4k detector frames.
+- [ ] Validate ring detection on fine powders with genuinely continuous rings.
+- [ ] Validate fragmented/textured rings and decide the useful range for `min_angular_coverage`.
+- [ ] Test mixtures of powder rings plus a few discrete single-crystal spots.
+- [ ] Validate anisotropic `(x, y)` reciprocal calibration; add explicit ellipse/distortion correction only if real data requires it.
+- [ ] Test two-phase and three-phase mixtures with overlapping ring positions.
+- [ ] Check whether pymatgen's XRD-based allowed-reflection filtering ever removes electron-diffraction rings that should remain plausible; if so, make the absence filter configurable.
+- [ ] Tune ring-position tolerances from real calibrated microscope data.
+
 ## OPTIMADE discovery
 
 - [ ] Verify the exact formula-normalization/query strategy against live OPTIMADE providers.
@@ -172,10 +206,11 @@ Validation / refinement:
 
 - [ ] Stabilize a small Python API around `resolve_crystal_structure(...)` / `resolve_formula(...)`.
 - [ ] Keep the core resolver independent from AgenTEM-specific classes.
-- [ ] Keep `detect_reciprocal_peaks` and `index_zone_axes` independently usable rather than hiding them behind the resolver API.
+- [ ] Keep `detect_reciprocal_peaks`, `index_zone_axes`, `detect_powder_rings`, and `index_powder_pattern` independently usable rather than hiding them behind the resolver API.
 - [x] Add an end-to-end debug notebook covering database search, peak finding/calibration, and indexing.
+- [x] Add a separate powder debug notebook rather than overloading the single-crystal workflow.
 - [ ] Improve CLI diagnostics for provider failures and candidate-reduction stages.
-- [ ] Add small focused examples only if they add value beyond the debug notebook.
+- [ ] Add small focused examples only if they add value beyond the debug notebooks.
 - [ ] Add CI once the live dependency/API behavior is stable.
 
 ## Later integration
