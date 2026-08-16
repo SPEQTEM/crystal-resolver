@@ -15,6 +15,7 @@ This file is the shared continuity point between development discussions and loc
 - Do not use `StructureMatcher` defaults blindly; in particular keep `scale=False` unless validation shows otherwise.
 - Preserve the original/native CIF when available. Any regenerated CIF must be marked as a derived artifact.
 - Missing metadata stays missing; never infer ambient temperature/pressure or experimental origin from absence.
+- Keep crystallographic utilities as **independent composable tools**, not one monolithic analysis suite.
 
 ## Immediate validation
 
@@ -29,6 +30,41 @@ This file is the shared continuity point between development discussions and loc
   - canonical COD records after `_cod_optimal` / `_cod_duplicateof` resolution;
   - final `StructureMatcher` families.
 - [ ] Test `Na4Fe3(PO4)2(P2O7)` as one representative real-world query.
+
+## Reciprocal-space peak tool
+
+Implemented as the independent utility `crystal_resolver.tools.detect_reciprocal_peaks`.
+
+Design invariants:
+
+- Input is a 2D NumPy array plus `image_kind="TEM"` or `"DP"`.
+- `TEM` input is treated as a real-space image and FFT-transformed internally after mean removal and Hann windowing.
+- `DP` input is treated directly as a diffraction pattern.
+- Peak detection uses deterministic NumPy/SciPy processing: smooth-background removal, local maxima and subpixel centroid refinement.
+- Output stays in detector/FFT pixel coordinates; reciprocal-space calibration is a separate tool/responsibility.
+- Friedel validation is **tri-state**:
+  - `matched`: opposite reflection detected;
+  - `occluded`: opposite reflection falls outside the observable region / behind the beam stop;
+  - `unpaired`: opposite location is observable but no reflection is detected.
+- Keep `matched` and `occluded`; reject only `unpaired`.
+- In DP mode, estimate the diffraction center from Friedel-pair midpoints when possible; use a visible direct beam or detector center only as fallbacks.
+- Accept an explicit `beam_stop_mask`; if none is supplied, use only conservative automatic beam-stop inference.
+
+Validation / refinement:
+
+- [ ] Run the synthetic reciprocal-peak tests in the local environment.
+- [ ] Validate TEM FFT peak detection on real HRTEM images with known lattice fringes.
+- [ ] Validate DP peak detection on real SAED/NBED patterns with both visible and saturated direct beams.
+- [ ] Validate diffraction-center recovery when the direct beam is shifted from detector center.
+- [ ] Validate explicit beam-stop masks on real geometries.
+- [ ] Stress-test automatic beam-stop inference; prefer false negatives over falsely masking observable reciprocal space.
+- [ ] Check the effect of strong diffuse scattering, Kikuchi features, detector hot pixels and saturated spots.
+- [ ] Tune `background_sigma`, `peak_sigma`, local-SNR threshold and Friedel tolerance from real data rather than synthetic examples.
+- [ ] Consider replacing centroid refinement with a small 2D Gaussian/paraboloid fit only if real calibration accuracy requires it.
+- [ ] Add a separate calibration utility mapping `(dx, dy)` pixels to reciprocal vectors.
+- [ ] Add the lightweight combinatorial phase/zone-axis indexer using pymatgen interplanar spacings and angles.
+- [ ] Use two reliable non-collinear peaks to generate candidate `(hkl1, hkl2, zone axis)` hypotheses, then validate against all remaining peaks.
+- [ ] Keep diffraction/FFT intensities secondary to geometry for initial phase/zone-axis identification.
 
 ## OPTIMADE discovery
 
