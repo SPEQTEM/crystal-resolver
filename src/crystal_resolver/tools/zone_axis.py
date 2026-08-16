@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from itertools import product
 from math import gcd
 from typing import Any, Sequence
@@ -30,7 +30,7 @@ class ZoneAxisIndexingConfig:
     min_support_groups: int = 3
     min_new_support_groups: int = 2
     max_solutions: int = 6
-    max_hypotheses: int = 300
+    max_hypotheses_per_phase: int = 100
     q_margin_fraction: float = 0.10
 
 
@@ -72,9 +72,7 @@ class ZoneAxisHypothesis:
 
     @property
     def matched_peak_indices(self) -> tuple[int, ...]:
-        return tuple(
-            sorted({index for match in self.matches for index in match.peak_indices})
-        )
+        return tuple(sorted({index for match in self.matches for index in match.peak_indices}))
 
 
 @dataclass(slots=True)
@@ -136,8 +134,7 @@ def _reduce_axis(axis: np.ndarray) -> tuple[int, int, int]:
         common = gcd(common, abs(value))
     if common:
         values = [value // common for value in values]
-    result = _canonical_hkl(tuple(values))
-    return result
+    return _canonical_hkl(tuple(values))
 
 
 def _line_angle_deg(v1: np.ndarray, v2: np.ndarray) -> float:
@@ -493,7 +490,7 @@ def _build_phase_hypotheses(
             hypothesis.zone_axis,
         )
     )
-    return hypotheses[: config.max_hypotheses]
+    return hypotheses[: config.max_hypotheses_per_phase]
 
 
 def _select_mixture(
@@ -547,14 +544,15 @@ def index_zone_axes(
 ) -> ZoneAxisIndexingResult:
     """Index one or more phases/orientations from calibrated reciprocal-space peaks.
 
-    The algorithm deliberately separates hypothesis generation from validation. Two
-    non-collinear observed reciprocal vectors generate candidate ``(hkl1, hkl2, [uvw])``
+    Two non-collinear observed reciprocal vectors generate candidate ``(hkl1, hkl2, [uvw])``
     assignments for each supplied phase. Each candidate predicts the complete zero-order
     reciprocal lattice in detector coordinates and is scored against *all* observed peaks.
 
     Multiple hypotheses are then selected by incremental peak coverage, so the returned
     ``solutions`` may contain different phases, different orientations of the same phase,
-    or both. ``hypotheses`` retains the wider ranked candidate set for ambiguity handling.
+    or both. Each phase retains its own bounded hypothesis pool before mixture selection so
+    a dominant phase cannot consume a shared candidate cap. ``hypotheses`` retains the wider
+    ranked candidate set for ambiguity handling.
 
     This is a geometric indexer: diffraction/FFT intensities are used only indirectly for
     seed ordering through the peak detector response. They are not treated as kinematic or
@@ -592,7 +590,6 @@ def index_zone_axes(
             hypothesis.zone_axis,
         )
     )
-    hypotheses = hypotheses[: config.max_hypotheses]
     solutions, covered_groups = _select_mixture(
         hypotheses,
         reflection_group_count=len(groups),
