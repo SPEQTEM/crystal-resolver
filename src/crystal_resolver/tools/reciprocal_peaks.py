@@ -58,13 +58,18 @@ def _validate_image(image: np.ndarray) -> np.ndarray:
     return data
 
 
-def _prepare_analysis_image(image: np.ndarray, image_kind: ImageKind) -> tuple[np.ndarray, tuple[float, float], str]:
+def _prepare_analysis_image(
+    image: np.ndarray,
+    image_kind: ImageKind,
+) -> tuple[np.ndarray, tuple[float, float], str]:
     if image_kind == "TEM":
         # Windowing suppresses FFT streaks caused by the finite image boundary.
         centered = image - np.mean(image)
         wy = np.hanning(image.shape[0])
         wx = np.hanning(image.shape[1])
-        spectrum = np.abs(np.fft.fftshift(np.fft.fft2(centered * wy[:, None] * wx[None, :])))
+        spectrum = np.abs(
+            np.fft.fftshift(np.fft.fft2(centered * wy[:, None] * wx[None, :]))
+        )
         center = (float(image.shape[1] // 2), float(image.shape[0] // 2))
         return spectrum, center, "fft_origin"
     return image, ((image.shape[1] - 1) / 2.0, (image.shape[0] - 1) / 2.0), "image_center"
@@ -91,7 +96,9 @@ def _candidate_maxima(
     response = smooth - background
 
     sigma = _robust_sigma(response)
-    threshold = float(np.median(response)) + threshold_sigma * max(sigma, np.finfo(float).eps)
+    threshold = float(np.median(response)) + threshold_sigma * max(
+        sigma, np.finfo(float).eps
+    )
     size = 2 * min_distance_px + 1
     maxima = response == ndimage.maximum_filter(response, size=size, mode="nearest")
     maxima &= response > threshold
@@ -105,7 +112,12 @@ def _candidate_maxima(
     return response, np.argwhere(maxima)
 
 
-def _refine_centroid(response: np.ndarray, y: int, x: int, radius: int = 2) -> tuple[float, float, float]:
+def _refine_centroid(
+    response: np.ndarray,
+    y: int,
+    x: int,
+    radius: int = 2,
+) -> tuple[float, float, float]:
     y0 = max(0, y - radius)
     y1 = min(response.shape[0], y + radius + 1)
     x0 = max(0, x - radius)
@@ -121,7 +133,11 @@ def _refine_centroid(response: np.ndarray, y: int, x: int, radius: int = 2) -> t
     return xr, yr, float(response[y, x])
 
 
-def _build_peaks(image: np.ndarray, response: np.ndarray, maxima: np.ndarray) -> list[ReciprocalPeak]:
+def _build_peaks(
+    image: np.ndarray,
+    response: np.ndarray,
+    maxima: np.ndarray,
+) -> list[ReciprocalPeak]:
     peaks: list[ReciprocalPeak] = []
     for y, x in maxima:
         xr, yr, peak_response = _refine_centroid(response, int(y), int(x))
@@ -143,14 +159,20 @@ def _build_peaks(image: np.ndarray, response: np.ndarray, maxima: np.ndarray) ->
     return peaks
 
 
-def _symmetry_score(center: np.ndarray, points: np.ndarray, tolerance: float) -> tuple[float, list[tuple[int, int]]]:
+def _symmetry_score(
+    center: np.ndarray,
+    points: np.ndarray,
+    tolerance: float,
+) -> tuple[float, list[tuple[int, int]]]:
     reflected = 2.0 * center[None, :] - points
     distances = np.linalg.norm(reflected[:, None, :] - points[None, :, :], axis=2)
     np.fill_diagonal(distances, np.inf)
     partners = np.argmin(distances, axis=1)
     best = distances[np.arange(len(points)), partners]
     matched = best <= tolerance
-    score = float(np.sum(np.exp(-np.square(best[matched] / max(tolerance, 1e-9)))))
+    score = float(
+        np.sum(np.exp(-np.square(best[matched] / max(tolerance, 1e-9))))
+    )
 
     pairs: list[tuple[int, int]] = []
     seen: set[tuple[int, int]] = set()
@@ -196,9 +218,9 @@ def _estimate_dp_center(
 
     # Keep the search bounded for unusually dense peak lists.
     if len(candidates) > 400:
-        candidates = candidates[:1] + candidates[1:: max(1, len(candidates) // 399)][:399]
+        stride = max(1, len(candidates) // 399)
+        candidates = candidates[:1] + candidates[1::stride][:399]
 
-    best_center = geometric
     best_pairs: list[tuple[int, int]] = []
     best_key = (-np.inf, -np.inf)
     for candidate in candidates:
@@ -207,7 +229,6 @@ def _estimate_dp_center(
         key = (score, -float(np.linalg.norm(candidate - geometric)))
         if key > best_key:
             best_key = key
-            best_center = candidate
             best_pairs = pairs
 
     if best_pairs:
@@ -223,7 +244,10 @@ def _estimate_dp_center(
     return (float(geometric[0]), float(geometric[1])), "image_center"
 
 
-def _infer_beam_stop_mask(image: np.ndarray, center_xy: tuple[float, float]) -> np.ndarray:
+def _infer_beam_stop_mask(
+    image: np.ndarray,
+    center_xy: tuple[float, float],
+) -> np.ndarray:
     """Conservatively infer a central beam-stop shadow in a diffraction pattern.
 
     Only pixels that are anomalously dark relative to other pixels at the same radius and
@@ -306,7 +330,7 @@ def _apply_friedel_filter(
 
         if partner >= 0 and distances[partner] <= tolerance_px:
             peak.friedel_status = "matched"
-            peak.friedel_partner = partner
+            peak.friedel_partner = None
             kept.append(peak)
         elif _masked(observable_mask, float(expected[0]), float(expected[1])):
             peak.friedel_status = "occluded"
@@ -320,13 +344,39 @@ def _apply_friedel_filter(
     return kept, rejected
 
 
-def _update_relative_coordinates(peaks: list[ReciprocalPeak], center_xy: tuple[float, float]) -> None:
+def _update_relative_coordinates(
+    peaks: list[ReciprocalPeak],
+    center_xy: tuple[float, float],
+) -> None:
     cx, cy = center_xy
     for peak in peaks:
         peak.dx = peak.x - cx
         peak.dy = peak.y - cy
         peak.radius = float(np.hypot(peak.dx, peak.dy))
         peak.angle_rad = float(np.arctan2(peak.dy, peak.dx))
+
+
+def _assign_partner_indices(
+    peaks: list[ReciprocalPeak],
+    *,
+    center_xy: tuple[float, float],
+    tolerance_px: float,
+) -> None:
+    """Assign partner indices after final sorting so indices remain valid to callers."""
+
+    if len(peaks) < 2:
+        return
+    cx, cy = center_xy
+    points = np.array([[p.x, p.y] for p in peaks], dtype=float)
+    for i, peak in enumerate(peaks):
+        if peak.friedel_status != "matched":
+            peak.friedel_partner = None
+            continue
+        expected = np.array([2.0 * cx - peak.x, 2.0 * cy - peak.y])
+        distances = np.linalg.norm(points - expected[None, :], axis=1)
+        distances[i] = np.inf
+        partner = int(np.argmin(distances))
+        peak.friedel_partner = partner if distances[partner] <= tolerance_px else None
 
 
 def detect_reciprocal_peaks(
@@ -421,6 +471,8 @@ def detect_reciprocal_peaks(
 
     kept.sort(key=lambda p: p.response, reverse=True)
     rejected.sort(key=lambda p: p.response, reverse=True)
+    _assign_partner_indices(kept, center_xy=center, tolerance_px=friedel_tolerance_px)
+
     return PeakDetectionResult(
         image_kind=typed_kind,
         center_xy=center,
