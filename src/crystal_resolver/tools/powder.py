@@ -22,6 +22,7 @@ class PowderRingDetectionConfig:
     center_search_radius_px: float | None = None
     center_coarse_step_px: float = 2.0
     center_fine_step_px: float = 0.5
+    center_search_max_size: int = 384
     radial_bin_px: float = 1.0
     radial_smoothing_sigma: float = 1.0
     background_sigma_bins: float = 12.0
@@ -55,6 +56,7 @@ class PowderRingDetectionResult:
     center_source: str
     rings: list[PowderRing]
     radial_coordinate_px: np.ndarray
+    radial_coordinate_q: np.ndarray | None
     radial_profile: np.ndarray
     radial_background: np.ndarray
     radial_residual: np.ndarray
@@ -141,7 +143,9 @@ def _validate_image(image: np.ndarray) -> np.ndarray:
     return data
 
 
-def _normalize_pixel_size(pixel_size: float | tuple[float, float] | None) -> tuple[float, float] | None:
+def _normalize_pixel_size(
+    pixel_size: float | tuple[float, float] | None,
+) -> tuple[float, float] | None:
     if pixel_size is None:
         return None
     if np.isscalar(pixel_size):
@@ -156,7 +160,10 @@ def _normalize_pixel_size(pixel_size: float | tuple[float, float] | None) -> tup
     return values
 
 
-def _prepare_image(image: np.ndarray, image_kind: str) -> tuple[np.ndarray, tuple[float, float], str]:
+def _prepare_image(
+    image: np.ndarray,
+    image_kind: str,
+) -> tuple[np.ndarray, tuple[float, float], str]:
     kind = image_kind.upper()
     if kind not in {"TEM", "DP"}:
         raise ValueError("image_kind must be 'TEM' or 'DP'")
@@ -164,7 +171,9 @@ def _prepare_image(image: np.ndarray, image_kind: str) -> tuple[np.ndarray, tupl
         centered = image - np.mean(image)
         wy = np.hanning(image.shape[0])
         wx = np.hanning(image.shape[1])
-        spectrum = np.abs(np.fft.fftshift(np.fft.fft2(centered * wy[:, None] * wx[None, :])))
+        spectrum = np.abs(
+            np.fft.fftshift(np.fft.fft2(centered * wy[:, None] * wx[None, :]))
+        )
         center = (float(image.shape[1] // 2), float(image.shape[0] // 2))
         return spectrum, center, "fft_origin"
     center = ((image.shape[1] - 1) / 2.0, (image.shape[0] - 1) / 2.0)
@@ -193,6 +202,17 @@ def _robust_sigma(values: np.ndarray) -> float:
     med = float(np.median(finite))
     mad = float(np.median(np.abs(finite - med)))
     return 1.4826 * mad if mad > 0 else float(np.std(finite))
+
+
+def _winsorize(image: np.ndarray, mask: np.ndarray | None) -> np.ndarray:
+    valid = np.isfinite(image)
+    if mask is not None:
+        valid &= ~mask
+    values = image[valid]
+    if values.size == 0:
+        raise ValueError("mask excludes every image pixel")
+    lo, hi = np.percentile(values, [0.5, 99.5])
+    return np.clip(image, lo, hi)
 
 
 def _radius_map(
@@ -228,21 +248,20 @@ def _radial_mean_profile(
     valid = np.isfinite(image)
     if mask is not None:
         valid &= ~mask
-    max_bin = int(np.max(bins[valid])) if np.any(valid) else 0
-
-    # Global winsorization keeps hot pixels / isolated spots from dominating center fitting.
-    values = image[valid]
-    if values.size == 0:
+    if not np.any(valid):
         raise ValueError("mask excludes every image pixel")
-    lo, hi = np.percentile(values, [0.5, 99.5])
-    clipped = np.clip(image, lo, hi)
+    max_bin = int(np.max(bins[valid]))
 
     flat_bins = bins[valid].ravel()
-    flat_values = clipped[valid].ravel()
+    flat_values = image[valid].ravel()
     sums = np.bincount(flat_bins, weights=flat_values, minlength=max_bin + 1)
     counts = np.bincount(flat_bins, minlength=max_bin + 1)
-    profile = np.divide(sums, counts, out=np.zeros_like(sums, dtype=float), where=counts > 0)
-
+    profile = np.divide(
+        sums,
+        counts,
+        out=np.zeros_like(sums, dtype=float),
+        where=counts > 0,
+    )
     coordinate = np.arange(len(profile), dtype=float) * bin_width
     return coordinate, profile, counts.astype(float), effective_step
 
@@ -258,17 +277,17 @@ def _profile_sharpness(profile: np.ndarray, config: PowderRingDetectionConfig) -
     return float(np.mean(np.square(derivative)) / (scale * scale))
 
 
-def _search_dp_center(
+def _search_center_on_image(
     image: np.ndarray,
     initial_center: tuple[float, float],
     *,
     mask: np.ndarray | None,
     reciprocal_step_xy: tuple[float, float] | None,
+    search_radius: float,
+    coarse_step: float,
+    fine_step: float,
     config: PowderRingDetectionConfig,
 ) -> tuple[float, float]:
-    radius = config.center_search_radius_px
-    if radius is None:
-        radius = max(4.0, 0.06 * min(image.shape))
     cx0, cy0 = initial_center
 
     def evaluate(cx: float, cy: float) -> float:
@@ -283,8 +302,7 @@ def _search_dp_center(
 
     best = (cx0, cy0)
     best_score = evaluate(*best)
-    coarse = max(config.center_coarse_step_px, 0.5)
-    offsets = np.arange(-radius, radius + 0.5 * coarse, coarse)
+    offsets = np.arange(-search_radius, search_radius + 0.5 * coarse_step, coarse_step)
     for dy in offsets:
         for dx in offsets:
             candidate = (cx0 + float(dx), cy0 + float(dy))
@@ -293,9 +311,8 @@ def _search_dp_center(
                 best_score = score
                 best = candidate
 
-    fine = max(config.center_fine_step_px, 0.1)
-    fine_radius = max(coarse, 2.0 * fine)
-    offsets = np.arange(-fine_radius, fine_radius + 0.5 * fine, fine)
+    fine_radius = max(coarse_step, 2.0 * fine_step)
+    offsets = np.arange(-fine_radius, fine_radius + 0.5 * fine_step, fine_step)
     bx, by = best
     for dy in offsets:
         for dx in offsets:
@@ -305,6 +322,54 @@ def _search_dp_center(
                 best_score = score
                 best = candidate
     return float(best[0]), float(best[1])
+
+
+def _search_dp_center(
+    image: np.ndarray,
+    initial_center: tuple[float, float],
+    *,
+    mask: np.ndarray | None,
+    reciprocal_step_xy: tuple[float, float] | None,
+    config: PowderRingDetectionConfig,
+) -> tuple[float, float]:
+    """Search the powder center on a bounded, downsampled image for predictable cost."""
+
+    max_size = max(64, int(config.center_search_max_size))
+    stride = max(1, int(np.ceil(max(image.shape) / max_size)))
+    if stride > 1:
+        sigma = max(0.5, 0.4 * stride)
+        work = ndimage.gaussian_filter(image, sigma=sigma)[::stride, ::stride]
+        work_mask = mask[::stride, ::stride] if mask is not None else None
+        work_center = (initial_center[0] / stride, initial_center[1] / stride)
+        work_steps = (
+            tuple(value * stride for value in reciprocal_step_xy)
+            if reciprocal_step_xy is not None
+            else None
+        )
+    else:
+        work = image
+        work_mask = mask
+        work_center = initial_center
+        work_steps = reciprocal_step_xy
+
+    if config.center_search_radius_px is None:
+        search_radius = max(3.0, 0.03 * min(image.shape)) / stride
+    else:
+        search_radius = max(1.0, config.center_search_radius_px / stride)
+    coarse_step = max(1.0, config.center_coarse_step_px / stride)
+    fine_step = max(0.25, config.center_fine_step_px / stride)
+
+    center = _search_center_on_image(
+        work,
+        work_center,
+        mask=work_mask,
+        reciprocal_step_xy=work_steps,
+        search_radius=search_radius,
+        coarse_step=coarse_step,
+        fine_step=fine_step,
+        config=config,
+    )
+    return float(center[0] * stride), float(center[1] * stride)
 
 
 def _angular_coverage(
@@ -377,6 +442,7 @@ def detect_powder_rings(
         if effective_mask.shape != analysis.shape:
             raise ValueError("mask must have the same shape as the analyzed image")
 
+    clipped = _winsorize(analysis, effective_mask)
     if kind == "TEM":
         center = default_center
     elif center_xy is not None:
@@ -384,7 +450,7 @@ def detect_powder_rings(
         center_source = "provided"
     else:
         center = _search_dp_center(
-            analysis,
+            clipped,
             default_center,
             mask=effective_mask,
             reciprocal_step_xy=reciprocal_step_xy,
@@ -393,7 +459,7 @@ def detect_powder_rings(
         center_source = "radial_sharpness"
 
     coordinate, profile, _, effective_step = _radial_mean_profile(
-        analysis,
+        clipped,
         center,
         mask=effective_mask,
         reciprocal_step_xy=reciprocal_step_xy,
@@ -413,21 +479,24 @@ def detect_powder_rings(
         prominence=min_prominence,
         distance=config.min_ring_distance_bins,
     )
-    widths = signal.peak_widths(residual, peak_indices, rel_height=0.5)[0] if len(peak_indices) else []
+    widths = (
+        signal.peak_widths(residual, peak_indices, rel_height=0.5)[0]
+        if len(peak_indices)
+        else []
+    )
 
     rings: list[PowderRing] = []
     for position, peak_index in enumerate(peak_indices):
         radial_value = float(coordinate[peak_index])
         prominence = float(properties["prominences"][position])
-        baseline = float(smooth[peak_index] - prominence)
         coverage = _angular_coverage(
-            analysis,
+            clipped,
             center,
             radial_value,
             reciprocal_step_xy=reciprocal_step_xy,
             effective_step=effective_step,
             mask=effective_mask,
-            baseline=baseline,
+            baseline=float(background[peak_index]),
             prominence=prominence,
             config=config,
         )
@@ -438,12 +507,10 @@ def detect_powder_rings(
             radius_px = radial_value
             q = None
             d = None
-            width_px = float(widths[position] * config.radial_bin_px)
         else:
             q = radial_value
             d = 1.0 / q if q > 0 else None
             radius_px = radial_value / effective_step
-            width_px = float(widths[position] * config.radial_bin_px)
 
         rings.append(
             PowderRing(
@@ -452,19 +519,21 @@ def detect_powder_rings(
                 d_angstrom=d,
                 intensity=float(smooth[peak_index]),
                 prominence=prominence,
-                width_px=width_px,
+                width_px=float(widths[position] * config.radial_bin_px),
                 angular_coverage=float(coverage),
             )
         )
 
     rings.sort(key=lambda ring: ring.radius_px)
     radial_coordinate_px = coordinate / effective_step
+    radial_coordinate_q = coordinate if reciprocal_step_xy is not None else None
     return PowderRingDetectionResult(
         image_kind=kind,
         center_xy=center,
         center_source=center_source,
         rings=rings,
         radial_coordinate_px=radial_coordinate_px,
+        radial_coordinate_q=radial_coordinate_q,
         radial_profile=profile,
         radial_background=background,
         radial_residual=residual,
@@ -514,8 +583,8 @@ def _families_to_phases(
 
 
 def _predicted_powder_rings(structure: Structure, q_max: float) -> list[_PredictedRing]:
-    # XRDCalculator is used here only as a convenient structure-factor/systematic-absence
-    # filter and hkl-family generator. X-ray intensities themselves are deliberately ignored.
+    # XRDCalculator is used only as a convenient structure-factor/systematic-absence filter
+    # and hkl-family generator. X-ray intensities themselves are deliberately ignored.
     wavelength = min(1.0, 1.8 / max(q_max, 1e-6))
     pattern = XRDCalculator(wavelength=wavelength).get_pattern(
         structure,
@@ -649,7 +718,9 @@ def index_powder_pattern(
     if not observed:
         return PowderIndexingResult(hypotheses=[], solutions=[], unassigned_ring_indices=())
     if any(ring.q is None for ring in observed):
-        raise ValueError("powder rings are not calibrated; provide pixel_size to detect_powder_rings")
+        raise ValueError(
+            "powder rings are not calibrated; provide pixel_size to detect_powder_rings"
+        )
 
     normalized_phases = _families_to_phases(phases)
     hypotheses: list[PowderPhaseHypothesis] = []
