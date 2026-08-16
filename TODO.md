@@ -19,7 +19,7 @@ This file is the shared continuity point between development discussions and loc
 
 ## Immediate validation
 
-- [ ] Clone the repository into the local Codex development environment.
+- [ ] Clone/pull the repository into the local Codex development environment.
 - [ ] Create/activate a virtual environment and install `.[dev]` dependencies.
 - [ ] Run the complete test suite with real `pymatgen` and `optimade` installed.
 - [ ] Fix any API/version mismatches exposed by the live environment.
@@ -41,7 +41,11 @@ Design invariants:
 - `TEM` input is treated as a real-space image and FFT-transformed internally after mean removal and Hann windowing.
 - `DP` input is treated directly as a diffraction pattern.
 - Peak detection uses deterministic NumPy/SciPy processing: smooth-background removal, local maxima and subpixel centroid refinement.
-- Output stays in detector/FFT pixel coordinates; reciprocal-space calibration is a separate tool/responsibility.
+- Pixel-space coordinates are always retained.
+- Optional `pixel_size` calibrates peaks directly to `qx`, `qy`, `q` in Å⁻¹:
+  - TEM: real-space image sampling in Å/pixel;
+  - DP: reciprocal-space sampling in Å⁻¹/pixel;
+  - scalar or `(x, y)` sampling is accepted.
 - Friedel validation is **tri-state**:
   - `matched`: opposite reflection detected;
   - `occluded`: opposite reflection falls outside the observable region / behind the beam stop;
@@ -53,18 +57,54 @@ Design invariants:
 Validation / refinement:
 
 - [ ] Run the synthetic reciprocal-peak tests in the local environment.
-- [ ] Validate TEM FFT peak detection on real HRTEM images with known lattice fringes.
-- [ ] Validate DP peak detection on real SAED/NBED patterns with both visible and saturated direct beams.
+- [ ] Validate TEM FFT peak detection and reciprocal calibration on real HRTEM images with known lattice fringes.
+- [ ] Validate DP peak detection and reciprocal calibration on real SAED/NBED patterns with both visible and saturated direct beams.
 - [ ] Validate diffraction-center recovery when the direct beam is shifted from detector center.
 - [ ] Validate explicit beam-stop masks on real geometries.
 - [ ] Stress-test automatic beam-stop inference; prefer false negatives over falsely masking observable reciprocal space.
 - [ ] Check the effect of strong diffuse scattering, Kikuchi features, detector hot pixels and saturated spots.
 - [ ] Tune `background_sigma`, `peak_sigma`, local-SNR threshold and Friedel tolerance from real data rather than synthetic examples.
 - [ ] Consider replacing centroid refinement with a small 2D Gaussian/paraboloid fit only if real calibration accuracy requires it.
-- [ ] Add a separate calibration utility mapping `(dx, dy)` pixels to reciprocal vectors.
-- [ ] Add the lightweight combinatorial phase/zone-axis indexer using pymatgen interplanar spacings and angles.
-- [ ] Use two reliable non-collinear peaks to generate candidate `(hkl1, hkl2, zone axis)` hypotheses, then validate against all remaining peaks.
-- [ ] Keep diffraction/FFT intensities secondary to geometry for initial phase/zone-axis identification.
+
+## Zone-axis / phase indexing tool
+
+Implemented as the independent utility `crystal_resolver.tools.index_zone_axes`.
+
+Design invariants:
+
+- Input is a calibrated `PeakDetectionResult` plus one or more candidate `StructureFamily` objects or raw `pymatgen.Structure` objects.
+- Use only reciprocal-space geometry for the first implementation; do not interpret diffraction/FFT intensity as structure-factor evidence.
+- Collapse detected Friedel pairs into independent reciprocal-vector groups before indexing so `+g/-g` do not count as two independent constraints.
+- Use two non-collinear observed reciprocal vectors only to **generate hypotheses**.
+- For each candidate phase, enumerate bounded `(hkl)` reflections using `pymatgen` crystallographic reciprocal-lattice geometry.
+- Candidate `(hkl1, hkl2)` pairs are screened by reciprocal-vector magnitudes and included angle.
+- Derive `[uvw]` from the common-zone constraint and use the seed pair to map the entire zero-order reciprocal lattice into detector coordinates.
+- Validate every hypothesis against **all** observed reciprocal-vector groups, not only the two seed peaks.
+- Retain a ranked hypothesis list rather than forcing a single answer.
+- Select a small non-exclusive mixture of hypotheses by incremental peak coverage.
+- Multiple selected solutions may represent:
+  - different phases;
+  - different orientations of the same phase;
+  - both simultaneously.
+- A hypothesis score is a geometric consensus score, not a probability.
+- Keep unassigned peaks explicit; they may indicate another phase/orientation, artefacts, or insufficient candidate structures.
+
+Validation / refinement:
+
+- [ ] Run the new synthetic zone-axis tests locally.
+- [ ] Verify the single cubic `[001]` test.
+- [ ] Verify simultaneous indexing of two phases in one peak set.
+- [ ] Verify simultaneous indexing of two orientations of the same phase.
+- [ ] Add tests for a minority orientation contributing only a few independent reflections.
+- [ ] Test non-cubic structures (orthorhombic, hexagonal, monoclinic) where simple cubic symmetry cannot hide indexing errors.
+- [ ] Test equivalent/symmetry-related zone axes and decide how much symmetry canonicalization the public result should perform.
+- [ ] Validate assignment robustness when some valid reflections are missing because of thickness/dynamical effects, beam stop or detection threshold.
+- [ ] Validate rejection/ambiguity behavior when two candidate phases have nearly identical reciprocal metrics.
+- [ ] Test mixtures with accidental peak overlap between phases.
+- [ ] Tune `q_abs_tolerance`, `q_rel_tolerance`, `angle_tolerance_deg`, `min_support_groups`, and `min_new_support_groups` from real data.
+- [ ] Benchmark runtime as candidate-family count, detected-peak count and `max_miller_index` increase.
+- [ ] If pair enumeration becomes expensive, add q-binning/indexing before considering a fundamentally different algorithm.
+- [ ] Consider optional systematic-absence / electron-scattering plausibility filtering only after the geometry-only indexer is validated.
 
 ## OPTIMADE discovery
 
@@ -130,6 +170,7 @@ Validation / refinement:
 
 - [ ] Stabilize a small Python API around `resolve_crystal_structure(...)` / `resolve_formula(...)`.
 - [ ] Keep the core resolver independent from AgenTEM-specific classes.
+- [ ] Keep `detect_reciprocal_peaks` and `index_zone_axes` independently usable rather than hiding them behind the resolver API.
 - [ ] Improve CLI diagnostics for provider failures and candidate-reduction stages.
 - [ ] Add examples for library and CLI use.
 - [ ] Add CI once the live dependency/API behavior is stable.
@@ -137,6 +178,6 @@ Validation / refinement:
 ## Later integration
 
 - [ ] Define the compact semantic projection suitable for an LLM/Objective agent.
-- [ ] Integrate with AgenTEM only after the standalone resolver is validated.
+- [ ] Integrate with AgenTEM only after the standalone resolver and crystallography tools are validated.
 - [ ] In AgenTEM, treat retrieved structures as **external scientific context**, not experimental evidence.
 - [ ] Keep unrestricted literature/web search out of this resolver unless a separate, explicit future requirement justifies it.
