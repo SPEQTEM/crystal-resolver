@@ -20,6 +20,12 @@ dev = [
   "pytest>=8",
   "ruff>=0.12",
 ]
+notebook = [
+  "imageio>=2.35",
+  "ipykernel>=6",
+  "jupyterlab>=4",
+  "matplotlib>=3.9",
+]
 
 [project.scripts]
 crystal-resolver = "crystal_resolver.cli:main"
