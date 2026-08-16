@@ -1,0 +1,33 @@
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[project]
+name = "crystal-resolver"
+version = "0.1.0"
+description = "Deterministic crystal-structure discovery and family reduction over OPTIMADE, with COD-aware canonicalization."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "optimade>=1.2,<2",
+  "pymatgen>=2026.7",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8",
+  "ruff>=0.12",
+]
+
+[project.scripts]
+crystal-resolver = "crystal_resolver.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/crystal_resolver"]
+
+[tool.pytest.ini_options]
+addopts = "-q"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
