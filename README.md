@@ -144,29 +144,24 @@ Notebook/debug environment:
 ```bash
 python -m pip install -e '.[dev,notebook]'
 jupyter lab notebooks/debug_pipeline.ipynb
+jupyter lab notebooks/debug_powder.ipynb
 ```
 
-## Debug notebook
+## Debug notebooks
 
-`notebooks/debug_pipeline.ipynb` exposes the single-crystal chain and its important intermediate objects:
+`notebooks/debug_pipeline.ipynb` exposes the discrete-spot/single-crystal chain:
 
 ```text
-formula
-  ↓
-OPTIMADE / COD resolution
-  ↓
-structural families
-  ↓
-TEM image or diffraction pattern
-  ↓
-peak detection + calibration
-  ↓
-phase / zone-axis hypotheses
-  ↓
-selected multi-phase / multi-orientation interpretation
+formula → structural families → TEM/DP → reciprocal peaks → phase / zone-axis hypotheses
 ```
 
-Set `IMAGE_PATH=None` to generate a simple synthetic diffraction pattern from the first resolved structural family. This allows the software chain to be exercised before introducing microscope data.
+`notebooks/debug_powder.ipynb` keeps the conceptually distinct powder path separate:
+
+```text
+formula → structural families → powder TEM/DP → radial profile/rings → powder phase hypotheses
+```
+
+Both notebooks can generate synthetic input from a resolved structural family before real microscope data are introduced.
 
 ## CLI
 
