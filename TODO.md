@@ -20,10 +20,12 @@ This file is the shared continuity point between development discussions and loc
 ## Immediate validation
 
 - [ ] Clone/pull the repository into the local Codex development environment.
-- [ ] Create/activate a virtual environment and install `.[dev]` dependencies.
+- [ ] Create/activate a virtual environment and install `.[dev,notebook]` dependencies.
 - [ ] Run the complete test suite with real `pymatgen` and `optimade` installed.
+- [ ] Open `notebooks/debug_pipeline.ipynb` and execute the synthetic end-to-end path top to bottom.
 - [ ] Fix any API/version mismatches exposed by the live environment.
 - [ ] Run the first end-to-end OPTIMADE query against real providers.
+- [ ] Replace the synthetic image in the notebook with one real calibrated DP and one real HRTEM image.
 - [ ] Use a formula with many independent refinements and inspect counts at each stage:
   - raw OPTIMADE hits;
   - usable hits after status filtering;
@@ -171,8 +173,9 @@ Validation / refinement:
 - [ ] Stabilize a small Python API around `resolve_crystal_structure(...)` / `resolve_formula(...)`.
 - [ ] Keep the core resolver independent from AgenTEM-specific classes.
 - [ ] Keep `detect_reciprocal_peaks` and `index_zone_axes` independently usable rather than hiding them behind the resolver API.
+- [x] Add an end-to-end debug notebook covering database search, peak finding/calibration, and indexing.
 - [ ] Improve CLI diagnostics for provider failures and candidate-reduction stages.
-- [ ] Add examples for library and CLI use.
+- [ ] Add small focused examples only if they add value beyond the debug notebook.
 - [ ] Add CI once the live dependency/API behavior is stable.
 
 ## Later integration
