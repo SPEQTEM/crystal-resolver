@@ -5,10 +5,12 @@ build-backend = "hatchling.build"
 [project]
 name = "crystal-resolver"
 version = "0.1.0"
-description = "Deterministic crystal-structure discovery and family reduction over OPTIMADE, with COD-aware canonicalization."
+description = "Deterministic crystal-structure discovery and family reduction over OPTIMADE, with small reusable crystallography tools."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
+  "numpy>=2.0",
+  "scipy>=1.14",
   "optimade>=1.2,<2",
   "pymatgen>=2026.7",
 ]
