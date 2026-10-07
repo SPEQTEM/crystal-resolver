@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Sequence
+from typing import Any
 
 import numpy as np
 from optimade.adapters.structures import Structure as OptimadeStructure
@@ -25,7 +26,11 @@ class PowderRingDetectionConfig:
     center_search_max_size: int = 384
     radial_bin_px: float = 1.0
     radial_smoothing_sigma: float = 1.0
+    background_method: str = "gaussian"
+    background_snip_half_window_fwhm: float = 3.0
     background_sigma_bins: float = 12.0
+    background_sigma_fraction: float | None = None  # final profile only; center search unchanged
+    background_max_peak_leakage: float | None = None  # isolated Gaussian peak-height fraction
     prominence_sigma: float = 4.0
     min_ring_distance_bins: int = 3
     min_radius_px: float = 5.0
@@ -63,6 +68,10 @@ class PowderRingDetectionResult:
     pixel_size_xy: tuple[float, float] | None = None
     reciprocal_step_xy: tuple[float, float] | None = None
     mask: np.ndarray | None = None
+    background_sigma_bins_used: float | None = None
+    background_peak_fwhm_bins: float | None = None
+    background_half_window_bins_used: int | None = None
+    radial_counts: np.ndarray | None = None
 
 
 @dataclass(slots=True, frozen=True)
@@ -75,6 +84,9 @@ class PowderIndexingConfig:
     min_support_rings: int = 2
     min_new_rings: int = 1
     max_solutions: int = 6
+    q_range: tuple[float, float] | None = None
+    use_xrd_intensities: bool = True
+    profile_sigma_q: float | None = None
 
 
 @dataclass(slots=True, frozen=True)
@@ -96,6 +108,10 @@ class PowderPhaseHypothesis:
     normalized_rms_error: float
     matched_fraction: float
     score: float
+    intensity_similarity: float = 0.0
+    predicted_intensity_coverage: float = 0.0
+    observed_intensity_coverage: float = 0.0
+    intensity_f1: float = 0.0
 
     @property
     def support_rings(self) -> int:
@@ -125,6 +141,7 @@ class _Phase:
 class _PredictedRing:
     q: float
     hkls: tuple[tuple[int, int, int], ...]
+    intensity: float = 1.0
 
 
 def _validate_image(image: np.ndarray) -> np.ndarray:
@@ -274,6 +291,74 @@ def _profile_sharpness(profile: np.ndarray, config: PowderRingDetectionConfig) -
     # Image intensities are fixed across candidate centers. Normalizing each
     # candidate by its own residual amplifies weak, mostly background profiles.
     return float(np.mean(np.square(derivative)))
+
+
+def _estimate_radial_background(
+    smooth: np.ndarray,
+    config: PowderRingDetectionConfig,
+) -> tuple[np.ndarray, float, float | None]:
+    """Estimate the final background; never used by the diffraction-center objective.
+
+    For an isolated Gaussian of standard deviation s, convolution with a normalized
+    Gaussian of width b retains s / sqrt(s**2 + b**2) of its peak height. Solve for b
+    using a robust measured peak FWHM and a requested leakage fraction. This describes
+    filter scale separation, not a physical scattering law or a bound for dense peaks.
+    For SNIP, return the maximum clipping half-window in bins instead of Gaussian sigma;
+    it is set directly from the measured FWHM, with the fixed-bin fallback if absent.
+    """
+    if config.background_method not in {"gaussian", "snip"}:
+        raise ValueError("background_method must be 'gaussian' or 'snip'")
+    sigma = config.background_sigma_bins
+    fwhm = None
+    leakage = config.background_max_peak_leakage
+    if leakage is not None and config.background_sigma_fraction is not None:
+        raise ValueError("Choose either background_max_peak_leakage or background_sigma_fraction")
+    if leakage is not None or config.background_method == "snip":
+        if leakage is not None and (not np.isfinite(leakage) or not 0 < leakage < 1):
+            raise ValueError("background_max_peak_leakage must be in (0, 1)")
+        # Use local high-pass noise to locate peaks, then measure their half-prominence
+        # widths in the original smoothed profile, not the background-subtracted pilot.
+        pilot = smooth - ndimage.gaussian_filter1d(smooth, config.background_sigma_bins)
+        noise = _robust_sigma(pilot)
+        peaks, _ = signal.find_peaks(
+            smooth,
+            prominence=config.prominence_sigma * max(noise, np.finfo(float).eps),
+            distance=config.min_ring_distance_bins,
+        )
+        peaks = peaks[peaks >= int(np.ceil(config.min_radius_px / config.radial_bin_px))]
+        if len(peaks):
+            widths = signal.peak_widths(smooth, peaks, rel_height=0.5)[0]
+            widths = widths[np.isfinite(widths) & (widths >= 2)]
+            if len(widths):
+                # Exclude diffuse halos and occasional merged features using a robust
+                # relative cutoff rather than a calibrated or fixed-pixel width.
+                widths = widths[widths <= 3 * np.median(widths)]
+                fwhm = float(np.median(widths))
+                peak_sigma = fwhm / np.sqrt(8 * np.log(2))
+                if leakage is not None:
+                    sigma = float(peak_sigma * np.sqrt(leakage**-2 - 1))
+        # No resolvable peaks: retain the explicit fixed-bin fallback and report None.
+    elif config.background_sigma_fraction is not None:
+        if not 0 < config.background_sigma_fraction <= 1:
+            raise ValueError("background_sigma_fraction must be in (0, 1]")
+        sigma = config.background_sigma_fraction * len(smooth)
+    if config.background_method == "snip":
+        factor = config.background_snip_half_window_fwhm
+        if not np.isfinite(factor) or factor <= 0:
+            raise ValueError("background_snip_half_window_fwhm must be positive")
+        half_window = max(1, int(np.ceil(factor * fwhm if fwhm else config.background_sigma_bins)))
+        half_window = min(half_window, max(1, (len(smooth) - 1) // 2))
+        # Second-order SNIP, decreasing windows: clip positive peaks to the mean
+        # of their neighbours. Convex declining continua survive this operation.
+        # See ROOT TSpectrum / pybaselines SNIP documentation. No new dependency.
+        background = smooth.copy()
+        for width in range(half_window, 0, -1):
+            padded = np.pad(background, width, mode="edge")
+            neighbours = (padded[: -2 * width] + padded[2 * width :]) / 2
+            background = np.minimum(background, neighbours)
+        background = ndimage.gaussian_filter1d(background, config.radial_smoothing_sigma)
+        return background, float(half_window), fwhm
+    return ndimage.gaussian_filter1d(smooth, sigma), float(sigma), fwhm
 
 
 def _search_center_on_image(
@@ -470,27 +555,43 @@ def detect_powder_rings(
         )
         center_source = "radial_sharpness"
 
-    coordinate, profile, _, effective_step = _radial_mean_profile(
+    coordinate, profile, counts, effective_step = _radial_mean_profile(
         clipped,
         center,
         mask=effective_mask,
         reciprocal_step_xy=reciprocal_step_xy,
         radial_bin_px=config.radial_bin_px,
     )
-    smooth = ndimage.gaussian_filter1d(profile, config.radial_smoothing_sigma)
-    background = ndimage.gaussian_filter1d(smooth, config.background_sigma_bins)
+    background_input = profile
+    if config.background_method == "snip":
+        # Empty masked annuli are missing observations, not zero-intensity background.
+        valid = counts > 0
+        background_input = np.interp(np.arange(len(profile)), np.flatnonzero(valid), profile[valid])
+    smooth = ndimage.gaussian_filter1d(background_input, config.radial_smoothing_sigma)
+    background, background_sigma, background_fwhm = _estimate_radial_background(smooth, config)
     residual = smooth - background
-    sigma = _robust_sigma(residual)
+    # A broad baseline leaves slow variations in the residual. Estimate noise from
+    # the original local high-pass scale so those variations do not hide weak peaks.
+    noise_residual = residual
+    if (
+        config.background_sigma_fraction is not None
+        or config.background_max_peak_leakage is not None
+        or config.background_method == "snip"
+    ):
+        noise_residual = smooth - ndimage.gaussian_filter1d(smooth, config.background_sigma_bins)
+    sigma = _robust_sigma(noise_residual)
     min_prominence = config.prominence_sigma * max(sigma, np.finfo(float).eps)
 
     min_bin = int(np.ceil(config.min_radius_px / config.radial_bin_px))
-    work = residual.copy()
-    work[: min(min_bin, len(work))] = -np.inf
     peak_indices, properties = signal.find_peaks(
-        work,
+        residual,
         prominence=min_prominence,
         distance=config.min_ring_distance_bins,
     )
+    # Filter after detection: inserting -inf at the cutoff creates artificial peaks.
+    retained = peak_indices >= min_bin
+    peak_indices = peak_indices[retained]
+    properties = {key: value[retained] for key, value in properties.items()}
     widths = (
         signal.peak_widths(residual, peak_indices, rel_height=0.5)[0] if len(peak_indices) else []
     )
@@ -558,6 +659,14 @@ def detect_powder_rings(
         pixel_size_xy=pixel_size_xy,
         reciprocal_step_xy=reciprocal_step_xy,
         mask=effective_mask,
+        background_sigma_bins_used=background_sigma
+        if config.background_method == "gaussian"
+        else None,
+        background_half_window_bins_used=int(background_sigma)
+        if config.background_method == "snip"
+        else None,
+        radial_counts=counts,
+        background_peak_fwhm_bins=background_fwhm,
     )
 
 
@@ -586,7 +695,7 @@ def _families_to_phases(
         candidate = item.representative
         converted = OptimadeStructure(candidate.record.resource).as_pymatgen
         if not isinstance(converted, Structure):
-            raise ValueError(f"{candidate.key} is not a periodic pymatgen Structure")
+            raise TypeError(f"{candidate.key} is not a periodic pymatgen Structure")
         normalized.append(
             _Phase(
                 label=candidate.key,
@@ -601,8 +710,8 @@ def _families_to_phases(
 
 
 def _predicted_powder_rings(structure: Structure, q_max: float) -> list[_PredictedRing]:
-    # XRDCalculator is used only as a convenient structure-factor/systematic-absence filter
-    # and hkl-family generator. X-ray intensities themselves are deliberately ignored.
+    # XRD intensities provide an approximate powder-pattern prior, including multiplicity.
+    # They are not a dynamical electron-diffraction calculation.
     reciprocal_points = structure.lattice.reciprocal_lattice_crystallographic.get_points_in_sphere(
         [[0, 0, 0]], [0, 0, 0], q_max
     )
@@ -619,18 +728,61 @@ def _predicted_powder_rings(structure: Structure, q_max: float) -> list[_Predict
         two_theta_range=(0.0, two_theta_max),
     )
     predicted: list[_PredictedRing] = []
-    for d, entries in zip(pattern.d_hkls, pattern.hkls, strict=True):
+    for d, entries, intensity in zip(pattern.d_hkls, pattern.hkls, pattern.y, strict=True):
         q = 1.0 / float(d)
         if q > q_max + 1e-12:
             continue
         hkls = tuple(tuple(int(value) for value in entry["hkl"]) for entry in entries)
-        predicted.append(_PredictedRing(q=q, hkls=hkls))
+        predicted.append(_PredictedRing(q=q, hkls=hkls, intensity=float(intensity)))
     predicted.sort(key=lambda item: item.q)
     return predicted
 
 
 def _q_tolerance(q: float, config: PowderIndexingConfig) -> float:
     return max(config.q_abs_tolerance, config.q_rel_tolerance * abs(q))
+
+
+def _profile_similarity(
+    observed: list[PowderRing],
+    predicted: list[_PredictedRing],
+    q_range: tuple[float, float],
+    sigma: float,
+    *,
+    use_xrd_intensities: bool,
+) -> tuple[float, np.ndarray, np.ndarray]:
+    """Compare broadened, nonnegative stick spectra over the same measured interval.
+
+    Observed integrated strengths are approximated by prominence * FWHM. Both spectra
+    use the same Gaussian width and independent normalization. Cosine similarity
+    includes all predicted lines, so unmatched strong lines increase the denominator
+    without increasing the overlap. No formula-specific preferences are applied.
+    """
+    lo, hi = q_range
+    grid = np.linspace(lo, hi, max(64, int(np.ceil((hi - lo) / (sigma / 4))) + 1))
+    obs = np.zeros_like(grid)
+    pred = np.zeros_like(grid)
+    observed_weights = np.array(
+        [max(r.prominence * r.width_px, 0.0) for r in observed], dtype=float
+    )
+    if not np.any(observed_weights):
+        observed_weights = np.ones(len(observed))
+    predicted_weights = np.array(
+        [max(r.intensity, 0.0) if use_xrd_intensities else 1.0 for r in predicted], dtype=float
+    )
+    if not np.any(predicted_weights):
+        predicted_weights = np.ones(len(predicted))
+    # Normalize before constructing profiles to avoid large structure-dependent scales.
+    observed_weights /= observed_weights.max()
+    predicted_weights /= predicted_weights.max()
+    for ring, weight in zip(observed, observed_weights, strict=True):
+        obs += weight * np.exp(-0.5 * ((grid - ring.q) / sigma) ** 2)
+    for ring, weight in zip(predicted, predicted_weights, strict=True):
+        # Limit work to the part where a Gaussian has non-negligible support.
+        selected = np.abs(grid - ring.q) <= 6 * sigma
+        pred[selected] += weight * np.exp(-0.5 * ((grid[selected] - ring.q) / sigma) ** 2)
+    norm = float(np.linalg.norm(obs) * np.linalg.norm(pred))
+    similarity = float(np.clip(np.dot(obs, pred) / norm, 0, 1)) if norm else 0.0
+    return similarity, observed_weights, predicted_weights
 
 
 def _match_phase(
@@ -640,8 +792,13 @@ def _match_phase(
     *,
     config: PowderIndexingConfig,
 ) -> PowderPhaseHypothesis | None:
-    q_max = max(float(ring.q) for ring in observed) * (1.0 + config.q_margin_fraction)
-    predicted = _predicted_powder_rings(phase.structure, q_max)
+    lo, hi = config.q_range or (
+        min(float(r.q) - _q_tolerance(float(r.q), config) for r in observed),
+        max(float(r.q) + _q_tolerance(float(r.q), config) for r in observed),
+    )
+    predicted = [r for r in _predicted_powder_rings(phase.structure, hi) if lo <= r.q <= hi]
+    if not predicted:
+        return None
     candidates: list[tuple[float, float, int, int]] = []
     for observed_index, ring in enumerate(observed):
         q = float(ring.q)
@@ -679,7 +836,27 @@ def _match_phase(
         return None
     rms = float(np.sqrt(np.mean(np.square(absolute_errors))))
     normalized_rms = float(np.sqrt(np.mean(np.square(normalized_errors))))
-    score = float(len(matches) * np.exp(-0.5 * normalized_rms**2))
+    sigma = config.profile_sigma_q or config.q_abs_tolerance / 2
+    similarity, obs_weights, pred_weights = _profile_similarity(
+        observed,
+        predicted,
+        (lo, hi),
+        sigma,
+        use_xrd_intensities=config.use_xrd_intensities,
+    )
+    observed_coverage = float(sum(obs_weights[i] for i in used_observed) / obs_weights.sum())
+    # Include unresolved/split predicted neighbours rather than only assigned sticks.
+    explained_predicted = [
+        any(abs(r.q - float(o.q)) <= _q_tolerance(float(o.q), config) for o in observed)
+        for r in predicted
+    ]
+    predicted_coverage = float(pred_weights[explained_predicted].sum() / pred_weights.sum())
+    intensity_f1 = (
+        2 * observed_coverage * predicted_coverage / (observed_coverage + predicted_coverage)
+        if observed_coverage + predicted_coverage
+        else 0.0
+    )
+    score = float(similarity * intensity_f1 * np.exp(-0.5 * normalized_rms**2))
     matches.sort(key=lambda match: match.observed_ring_index)
     return PowderPhaseHypothesis(
         phase_index=phase_index,
@@ -690,6 +867,10 @@ def _match_phase(
         normalized_rms_error=normalized_rms,
         matched_fraction=len(matches) / len(observed),
         score=score,
+        intensity_similarity=similarity,
+        predicted_intensity_coverage=predicted_coverage,
+        observed_intensity_coverage=observed_coverage,
+        intensity_f1=float(intensity_f1),
     )
 
 
@@ -702,15 +883,15 @@ def _select_phase_mixture(
     covered: set[int] = set()
     remaining = list(hypotheses)
     while remaining and len(selected) < config.max_solutions:
-        ranked: list[tuple[int, float, float, PowderPhaseHypothesis]] = []
+        ranked: list[tuple[float, int, float, PowderPhaseHypothesis]] = []
         for hypothesis in remaining:
             new_rings = hypothesis.matched_ring_indices - covered
             if len(new_rings) < config.min_new_rings:
                 continue
             ranked.append(
                 (
+                    hypothesis.score * len(new_rings) / hypothesis.support_rings,
                     len(new_rings),
-                    hypothesis.score,
                     -hypothesis.normalized_rms_error,
                     hypothesis,
                 )
@@ -735,9 +916,10 @@ def index_powder_pattern(
 ) -> PowderIndexingResult:
     """Match calibrated powder-ring positions against one or more candidate phases.
 
-    Ring positions are the primary evidence. XRD structure-factor calculations are used only
-    to obtain allowed hkl families/systematic absences; X-ray intensities are ignored. The
-    returned ``solutions`` may contain several phases when they explain complementary rings.
+    Rank by spectrum cosine similarity, intensity-weighted F1, and positional agreement.
+    Approximate measured peak areas are compared with XRD powder intensities by default.
+    All predicted lines in the measured q interval contribute, including missing lines.
+    These intensity priors are approximate for TEM. Mixture selection is exploratory.
     """
 
     config = config or PowderIndexingConfig()
@@ -749,6 +931,16 @@ def index_powder_pattern(
             "powder rings are not calibrated; provide pixel_size to detect_powder_rings"
         )
 
+    if config.q_abs_tolerance <= 0 or config.q_rel_tolerance < 0:
+        raise ValueError("q_abs_tolerance must be positive and q_rel_tolerance nonnegative")
+    if config.profile_sigma_q is not None and config.profile_sigma_q <= 0:
+        raise ValueError("profile_sigma_q must be positive")
+    if config.q_range is not None:
+        lo, hi = config.q_range
+        if not np.isfinite([lo, hi]).all() or not 0 <= lo < hi:
+            raise ValueError("q_range must contain finite increasing nonnegative bounds")
+        if any(not lo <= float(r.q) <= hi for r in observed):
+            raise ValueError("observed rings must lie within q_range")
     normalized_phases = _families_to_phases(phases)
     hypotheses: list[PowderPhaseHypothesis] = []
     for phase_index, phase in enumerate(normalized_phases):
@@ -758,9 +950,9 @@ def index_powder_pattern(
 
     hypotheses.sort(
         key=lambda hypothesis: (
+            -hypothesis.score,
             -hypothesis.support_rings,
             hypothesis.normalized_rms_error,
-            -hypothesis.score,
             hypothesis.phase_index,
         )
     )

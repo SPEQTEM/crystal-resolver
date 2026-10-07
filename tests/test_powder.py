@@ -178,3 +178,177 @@ def test_candidate_with_no_reflections_in_observed_range_returns_no_solution():
     result = index_powder_pattern(_ring_result([0.03, 0.04]), _simple_cubic(4.0))
     assert not result.solutions
     assert result.unassigned_ring_indices == (0, 1)
+
+
+def test_fractional_background_is_broad_without_changing_center_search():
+    image = _powder_image((96, 96), (48.5, 46.0), [14, 23, 32])
+    narrow = detect_powder_rings(image, "DP", pixel_size=0.01)
+    broad = detect_powder_rings(
+        image,
+        "DP",
+        pixel_size=0.01,
+        config=PowderRingDetectionConfig(background_sigma_fraction=0.20),
+    )
+    assert broad.center_xy == narrow.center_xy
+    # A wider baseline must contain less ring-scale curvature.
+    assert np.linalg.norm(np.diff(broad.radial_background, n=2)) < np.linalg.norm(
+        np.diff(narrow.radial_background, n=2)
+    )
+
+
+def test_intensity_score_penalizes_missing_strong_lines_and_dense_patterns(monkeypatch):
+    from crystal_resolver.tools import powder
+
+    correct = [powder._PredictedRing(q, (), 1.0) for q in (0.25, 0.35, 0.45)]
+    missing_strong = [*correct, powder._PredictedRing(0.40, (), 50.0)]
+    dense = [powder._PredictedRing(float(q), (), 1.0) for q in np.arange(0.2, 0.5, 0.002)]
+    patterns = {4: correct, 5: missing_strong, 6: dense}
+    monkeypatch.setattr(
+        powder, "_predicted_powder_rings", lambda s, q: patterns[round(s.lattice.a)]
+    )
+    result = index_powder_pattern(
+        _ring_result([0.25, 0.35, 0.45]),
+        [_simple_cubic(5), _simple_cubic(6), _simple_cubic(4)],
+        config=PowderIndexingConfig(q_abs_tolerance=0.004, q_range=(0.2, 0.5)),
+    )
+    assert result.hypotheses[0].phase_index == 2
+    assert result.solutions[0].phase_index == 2
+    scores = {h.phase_index: h.score for h in result.hypotheses}
+    assert scores[2] > 0.99
+    assert scores[0] < 0.1
+    assert scores[1] < 0.5
+
+
+def test_intensity_score_distinguishes_equal_positions_and_is_scale_invariant(monkeypatch):
+    from crystal_resolver.tools import powder
+
+    q_values = [0.25, 0.35, 0.45]
+    observed = _ring_result(q_values)
+    for r, weight in zip(observed.rings, [1, 10, 1], strict=True):
+        # Frozen ring dataclass: construct a replacement with the desired strength.
+        from dataclasses import replace
+
+        observed.rings[observed.rings.index(r)] = replace(r, prominence=weight)
+    patterns = {
+        4: [powder._PredictedRing(q, (), w) for q, w in zip(q_values, [1, 10, 1], strict=True)],
+        5: [powder._PredictedRing(q, (), w) for q, w in zip(q_values, [10, 1, 10], strict=True)],
+        6: [
+            powder._PredictedRing(q, (), w) for q, w in zip(q_values, [100, 1000, 100], strict=True)
+        ],
+    }
+    monkeypatch.setattr(
+        powder, "_predicted_powder_rings", lambda s, q: patterns[round(s.lattice.a)]
+    )
+    result = index_powder_pattern(
+        observed,
+        [_simple_cubic(a) for a in (4, 5, 6)],
+        config=PowderIndexingConfig(q_abs_tolerance=0.004, q_range=(0.2, 0.5)),
+    )
+    scores = {h.phase_index: h.score for h in result.hypotheses}
+    assert np.isclose(scores[0], scores[2])
+    assert scores[0] > 0.99
+    assert scores[1] < 0.3
+
+
+def test_strong_missing_line_is_scored_across_full_explicit_measured_interval(monkeypatch):
+    from crystal_resolver.tools import powder
+
+    correct = [powder._PredictedRing(q, (), 1.0) for q in (0.25, 0.35, 0.45)]
+    monkeypatch.setattr(
+        powder,
+        "_predicted_powder_rings",
+        lambda s, q: [
+            *correct,
+            powder._PredictedRing(0.65, (), 20.0),
+        ],
+    )
+    result = index_powder_pattern(
+        _ring_result([0.25, 0.35, 0.45]),
+        _simple_cubic(4),
+        config=PowderIndexingConfig(q_abs_tolerance=0.004, q_range=(0.2, 0.7)),
+    )
+    assert result.hypotheses[0].score < 0.1
+    assert np.isclose(result.hypotheses[0].predicted_intensity_coverage, 3 / 23)
+
+
+def test_fwhm_background_scale_has_the_requested_isolated_gaussian_leakage():
+    from crystal_resolver.tools.powder import _estimate_radial_background
+
+    x = np.arange(501, dtype=float)
+    peak_sigma = 4.0
+    profile = 5.0 + 100.0 * np.exp(-0.5 * ((x - 250) / peak_sigma) ** 2)
+    background, sigma, fwhm = _estimate_radial_background(
+        profile, PowderRingDetectionConfig(background_max_peak_leakage=0.10)
+    )
+    assert np.isclose(fwhm, peak_sigma * np.sqrt(8 * np.log(2)), rtol=0.005)
+    assert np.isclose(sigma / fwhm, np.sqrt(99) / np.sqrt(8 * np.log(2)))
+    assert np.isclose((background[250] - 5.0) / 100.0, 0.10, rtol=0.01)
+
+
+def test_fwhm_background_is_independent_of_calibration_and_keeps_center():
+    image = _powder_image((96, 96), (48, 48), [14, 23, 32], sigma=0.9)
+    config = PowderRingDetectionConfig(background_max_peak_leakage=0.10, prominence_sigma=2.0)
+    a = detect_powder_rings(image, "DP", pixel_size=0.01, config=config)
+    b = detect_powder_rings(image, "DP", pixel_size=0.02, config=config)
+    default = detect_powder_rings(image, "DP", pixel_size=0.01)
+    assert a.center_xy == default.center_xy == b.center_xy
+    assert np.isclose(a.background_sigma_bins_used, b.background_sigma_bins_used)
+    assert np.allclose(a.radial_background, b.radial_background)
+    assert np.allclose(a.radial_coordinate_q * 2, b.radial_coordinate_q)
+    assert a.background_peak_fwhm_bins is not None
+
+
+def test_fwhm_background_reports_fixed_bin_fallback_without_peaks():
+    from crystal_resolver.tools.powder import _estimate_radial_background
+
+    background, sigma, fwhm = _estimate_radial_background(
+        np.full(101, 5.0), PowderRingDetectionConfig(background_max_peak_leakage=0.10)
+    )
+    assert fwhm is None
+    assert sigma == 12.0
+    assert np.allclose(background, 5.0)
+
+
+def test_snip_removes_peak_bias_and_preserves_weak_neighbours():
+    from scipy.signal import find_peaks
+
+    from crystal_resolver.tools.powder import _estimate_radial_background
+
+    x = np.arange(501, dtype=float)
+    continuum = 10 + 80 / (1 + x / 100) ** 2
+    profile = continuum.copy()
+    for center, amplitude, sigma in ((230, 3, 2), (250, 100, 4), (270, 3, 2)):
+        profile += amplitude * np.exp(-0.5 * ((x - center) / sigma) ** 2)
+    gaussian, _, _ = _estimate_radial_background(
+        profile, PowderRingDetectionConfig(background_max_peak_leakage=0.10)
+    )
+    snip, half_window, fwhm = _estimate_radial_background(
+        profile, PowderRingDetectionConfig(background_method="snip")
+    )
+    assert fwhm is not None and half_window >= 3 * fwhm
+    # Peak-contaminated smoothing sits above the weak peaks; clipping removes that bias.
+    assert gaussian[230] > profile[230]
+    assert snip[230] < profile[230]
+    peaks, _ = find_peaks(profile - snip, prominence=1)
+    for expected in (230, 250, 270):
+        assert np.min(np.abs(peaks - expected)) <= 1
+    assert np.max(np.abs(snip[220:280] - continuum[220:280])) < 1.0
+
+
+def test_snip_does_not_change_center_and_handles_masked_empty_annuli():
+    image = _powder_image((96, 96), (48, 48), [14, 23, 32], sigma=0.9)
+    yy, xx = np.mgrid[:96, :96]
+    mask = np.hypot(xx - 48, yy - 48) < 10
+    default = detect_powder_rings(image, "DP", pixel_size=0.01, mask=mask)
+    snip = detect_powder_rings(
+        image,
+        "DP",
+        pixel_size=0.01,
+        mask=mask,
+        config=PowderRingDetectionConfig(background_method="snip", prominence_sigma=1.5),
+    )
+    assert snip.center_xy == default.center_xy
+    assert np.any(snip.radial_counts == 0)
+    assert np.all(snip.radial_background[:8] > 1)
+    assert snip.background_sigma_bins_used is None
+    assert snip.background_half_window_bins_used > 0
