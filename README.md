@@ -163,7 +163,9 @@ formula → structural families → TEM/DP → reciprocal peaks → phase / zone
 formula → structural families → powder TEM/DP → radial profile/rings → powder phase hypotheses
 ```
 
-Both notebooks can generate synthetic input from a resolved structural family before real microscope data are introduced.
+Both notebooks can generate synthetic input from a resolved structural family before real microscope data are introduced. They also load EMD images through RosettaSciIO, included in the `notebook` extra, and can use the stored image calibration. Multiple signals or frames require an explicit selection.
+
+`notebooks/index_niobium_oxide_emd.ipynb` loads the Ceta niobium oxide diffraction image, displays its calibration and beam-stop mask, detects powder rings, and searches COD and Materials Project for binary Nb–O structures without assuming a formula. It compares geometric phase matches, exposes competing candidates and predicted-line density, and saves reports under `results/niobium_oxide_emd/`. Database responses are cached under `.cache/niobium_oxide_emd/`; set `REFRESH_DATABASE=True` to fetch them again. Ring-position matches are tentative and do not establish a unique phase.
 
 ## CLI
 

@@ -1,0 +1,143 @@
+"""Optional microscopy-image loading for the debug notebooks."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+
+
+@dataclass(slots=True)
+class LoadedImage:
+    data: np.ndarray
+    axes: tuple[dict, ...] = ()
+    metadata: dict = field(default_factory=dict)
+
+    def pixel_size_xy(self, image_kind: str) -> tuple[float, float] | None:
+        """Convert stored spatial-axis scales to the detector API's (x, y) units."""
+        if image_kind.upper() not in {"DP", "TEM"}:
+            raise ValueError("image_kind must be 'DP' or 'TEM'")
+        if len(self.axes) != 2:
+            return None
+        from pint import DimensionalityError, UndefinedUnitError, UnitRegistry
+
+        registry = UnitRegistry()
+        target = "1 / angstrom" if image_kind.upper() == "DP" else "angstrom"
+        by_index = {axis["index_in_array"]: axis for axis in self.axes}
+        steps = []
+        for index in (1, 0):
+            axis = by_index.get(index, {})
+            if not axis.get("units") or "scale" not in axis:
+                return None
+            try:
+                value = abs(
+                    float(registry.Quantity(axis["scale"], axis["units"]).to(target).magnitude)
+                )
+            except (DimensionalityError, UndefinedUnitError, ValueError, TypeError):
+                return None
+            if not np.isfinite(value) or value <= 0:
+                return None
+            steps.append(value)
+        return tuple(steps)
+
+
+def load_2d_image(
+    path: str | Path,
+    *,
+    emd_signal_index: int | None = None,
+    emd_frame_index: int | tuple[int, ...] | None = None,
+) -> LoadedImage:
+    """Read an image, requiring explicit dataset/frame selection for ambiguous EMD files.
+
+    EMD image data are loaded lazily until dataset/frame selection is complete. Axes and
+    metadata are retained, but calibration is never applied implicitly by this function.
+    RosettaSciIO and imageio are optional notebook dependencies.
+    """
+    path = Path(path)
+    suffix = path.suffix.lower()
+    axes: tuple[dict, ...] = ()
+    metadata: dict = {}
+    if suffix == ".emd":
+        try:
+            from rsciio.emd import file_reader
+            from rsciio.utils.file import get_file_handle
+        except ImportError as exc:
+            raise RuntimeError("EMD loading requires pip install -e '.[notebook]'") from exc
+        signals = file_reader(path, select_type="images", lazy=True, stack_group=False)
+        handles = {}
+        try:
+            for signal in signals:
+                data = signal["data"]
+                handle = get_file_handle(data, warn=False) if hasattr(data, "dask") else None
+                if handle is not None:
+                    handles[id(handle)] = handle
+            if not signals:
+                raise ValueError("EMD file contains no supported image datasets")
+            if emd_signal_index is None:
+                if len(signals) != 1:
+                    choices = "; ".join(
+                        f"{i}: {s.get('metadata', {}).get('General', {}).get('title', '?')} "
+                        f"shape={s['data'].shape}"
+                        for i, s in enumerate(signals)
+                    )
+                    raise ValueError(f"Set EMD_SIGNAL_INDEX to select a dataset: {choices}")
+                emd_signal_index = 0
+            if not 0 <= emd_signal_index < len(signals):
+                raise ValueError(f"EMD_SIGNAL_INDEX must be between 0 and {len(signals) - 1}")
+            signal = signals[emd_signal_index]
+            array = signal["data"]
+            navigation_dims = array.ndim - 2
+            if navigation_dims > 0:
+                if emd_frame_index is None:
+                    if any(size != 1 for size in array.shape[:-2]):
+                        raise ValueError(
+                            f"EMD dataset shape={array.shape}: set EMD_FRAME_INDEX to select "
+                            "one image; use a tuple for multiple navigation dimensions"
+                        )
+                    indices = (0,) * navigation_dims
+                else:
+                    indices = (
+                        (emd_frame_index,) if isinstance(emd_frame_index, int) else emd_frame_index
+                    )
+                    if len(indices) != navigation_dims or not all(
+                        isinstance(i, int) for i in indices
+                    ):
+                        raise ValueError(
+                            f"EMD_FRAME_INDEX requires {navigation_dims} integer indices"
+                        )
+                array = array[indices]
+            elif emd_frame_index is not None:
+                raise ValueError("EMD_FRAME_INDEX is set but the selected dataset is already 2D")
+            if hasattr(array, "compute"):
+                array = array.compute()
+            axes = tuple(
+                {**axis, "index_in_array": axis["index_in_array"] - max(0, navigation_dims)}
+                for axis in signal.get("axes", [])
+                if axis.get("index_in_array", -1) >= max(0, navigation_dims)
+            )
+            metadata = signal.get("metadata", {})
+        finally:
+            for handle in handles.values():
+                handle.close()
+    elif suffix == ".npy":
+        array = np.load(path)
+    elif suffix == ".npz":
+        with np.load(path) as archive:
+            if len(archive.files) != 1:
+                raise ValueError("NPZ input must contain exactly one array")
+            array = archive[archive.files[0]]
+    else:
+        import imageio.v3 as iio
+
+        array = iio.imread(path)
+        if array.ndim == 3 and array.shape[-1] in (3, 4):
+            array = array[..., :3].mean(axis=-1)
+    if np.iscomplexobj(array):
+        raise ValueError(
+            "Complex FFT datasets need explicit reconstruction; load the original image"
+        )
+    array = np.asarray(array, dtype=float)
+    if array.ndim != 2 or not array.size:
+        raise ValueError(f"Expected a nonempty 2D image, got shape {array.shape}")
+    return LoadedImage(array, axes, metadata)

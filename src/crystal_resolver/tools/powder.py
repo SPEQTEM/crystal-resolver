@@ -403,19 +403,20 @@ def _angular_coverage(
     if not np.any(annulus):
         return 0.0
 
-    yy, xx = np.mgrid[: image.shape[0], : image.shape[1]]
+    yy, xx = np.nonzero(annulus)
     theta = np.mod(np.arctan2(yy - center_xy[1], xx - center_xy[0]), 2.0 * np.pi)
     sector = np.floor(theta / (2.0 * np.pi) * config.angular_sectors).astype(int)
+    values = image[yy, xx]
     threshold = baseline + 0.25 * prominence
 
     visible = 0
     active = 0
     for sector_index in range(config.angular_sectors):
-        selected = annulus & (sector == sector_index)
+        selected = sector == sector_index
         if np.count_nonzero(selected) < 2:
             continue
         visible += 1
-        if float(np.median(image[selected])) > threshold:
+        if float(np.median(values[selected])) > threshold:
             active += 1
     return active / visible if visible else 0.0
 
