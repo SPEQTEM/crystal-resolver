@@ -11,9 +11,7 @@ from crystal_resolver.tools import (
 
 def _rotate(vector, angle_deg):
     angle = np.radians(angle_deg)
-    rotation = np.array(
-        [[np.cos(angle), -np.sin(angle)], [np.sin(angle), np.cos(angle)]]
-    )
+    rotation = np.array([[np.cos(angle), -np.sin(angle)], [np.sin(angle), np.cos(angle)]])
     return rotation @ np.asarray(vector, dtype=float)
 
 
@@ -134,3 +132,100 @@ def test_two_orientations_of_same_phase_are_not_forced_into_one_solution():
     assert all(solution.phase_index == 0 for solution in result.solutions)
     assert len({solution.matched_group_indices for solution in result.solutions}) >= 2
     assert not result.unassigned_peak_indices
+
+
+def test_friedel_pairs_with_shared_centroid_offset_do_not_cancel():
+    structure = _simple_cubic(4.0)
+    peaks = _peak_result([(0.25, 0.0), (0.0, 0.25), (0.25, 0.25), (0.5, 0.0)])
+    for peak in peaks.peaks:
+        # Both horizontal partners now have positive qy, crossing the old sign boundary.
+        peak.qx += 0.0008
+        peak.qy += 0.001
+    result = index_zone_axes(peaks, structure, config=_tight_config())
+    assert result.reflection_group_count == 4
+    assert result.solutions[0].support_groups == 4
+    assert not result.unassigned_peak_indices
+    for match in result.solutions[0].matches:
+        assert np.isclose(
+            np.linalg.norm(match.observed_qxy), np.linalg.norm(match.predicted_qxy), atol=1e-10
+        )
+        assert np.isclose(
+            match.error, np.linalg.norm(np.asarray(match.observed_qxy) - match.predicted_qxy)
+        )
+
+
+def test_indexes_nonorthogonal_lattice_in_oblique_zone():
+    lattice = Lattice.from_parameters(4.1, 5.2, 6.3, 77.0, 84.0, 68.0)
+    structure = Structure(lattice, ["Si"], [[0, 0, 0]])
+    normal = lattice.get_cartesian_coords((1, 1, 1))
+    normal /= np.linalg.norm(normal)
+    first = np.array([1.0, 0.0, 0.0])
+    first -= np.dot(first, normal) * normal
+    first /= np.linalg.norm(first)
+    second = np.cross(normal, first)
+    vectors = []
+    for hkl in [(1, -1, 0), (0, 1, -1), (1, 0, -1), (2, -1, -1), (1, -2, 1)]:
+        g = lattice.reciprocal_lattice_crystallographic.get_cartesian_coords(hkl)
+        vectors.append(_rotate([np.dot(g, first), np.dot(g, second)], 31.0))
+    result = index_zone_axes(_peak_result(vectors), structure, config=_tight_config())
+    assert result.solutions[0].zone_axis == (1, 1, 1)
+    assert result.solutions[0].support_groups == 5
+    assert not result.unassigned_peak_indices
+
+
+def test_gaussian_dp_has_full_coverage_without_stretching_the_lattice():
+    from crystal_resolver.tools import detect_reciprocal_peaks
+
+    # Notebook lattice, with a long c axis that made tilted zones competitive when
+    # the old projection could compress their reciprocal vectors.
+    a, b, c = 6.605849, 10.814440, 18.444050
+    structure = Structure(Lattice.orthorhombic(a, b, c), ["Si"], [[0, 0, 0]])
+    vectors = [np.array([h / a, k / b]) for h in range(-5, 6) for k in range(-5, 6) if h or k]
+    vectors.sort(key=np.linalg.norm)
+    size, sampling = 512, 0.005
+    yy, xx = np.mgrid[:size, :size]
+    center = (size - 1) / 2
+    image = 350.0 * np.exp(-((xx - center) ** 2 + (yy - center) ** 2) / (2 * 2.2**2))
+    for rank, vector in enumerate(vectors[:80]):
+        x, y = center + vector / sampling
+        image += (200.0 / (1 + 0.08 * rank)) * np.exp(
+            -((xx - x) ** 2 + (yy - y) ** 2) / (2 * 1.4**2)
+        )
+    peaks = detect_reciprocal_peaks(image, "DP", pixel_size=sampling)
+    result = index_zone_axes(peaks, structure)
+    assert len(peaks.peaks) == 78
+    assert result.reflection_group_count == 39
+    assert result.solutions[0].zone_axis == (0, 0, 1)
+    assert result.solutions[0].matched_fraction == 1.0
+    assert not result.unassigned_peak_indices
+    assert not any(
+        h.zone_axis in ((1, 0, 1), (1, 0, -1)) and h.matched_fraction == 1.0
+        for h in result.hypotheses
+    )
+    reciprocal = structure.lattice.reciprocal_lattice_crystallographic
+    for hypothesis in result.hypotheses:
+        for match in hypothesis.matches:
+            expected_q = np.linalg.norm(reciprocal.get_cartesian_coords(match.hkl))
+            assert np.isclose(np.linalg.norm(match.predicted_qxy), expected_q, atol=1e-10)
+            assert np.isclose(
+                match.error, np.linalg.norm(np.asarray(match.observed_qxy) - match.predicted_qxy)
+            )
+
+
+def test_assignment_preserves_coverage_when_nearest_matches_compete():
+    from crystal_resolver.tools.zone_axis import _match_pattern, _observed_groups
+
+    groups = _observed_groups(_peak_result([(0.25, 0.0), (0.25, 0.01)]))
+    # Group 0 prefers reflection 0, but group 1 cannot reach reflection 1.
+    # The two-group assignment must give group 0 its second choice.
+    predicted = np.array([[0.25, 0.004], [0.25, -0.01]])
+    hkls = np.array([[1, 0, 0], [1, 1, 0]])
+    matches, _, _ = _match_pattern(
+        groups,
+        predicted,
+        hkls,
+        config=ZoneAxisIndexingConfig(q_abs_tolerance=0.015, q_rel_tolerance=0.0),
+    )
+    assert len(matches) == 2
+    assert len({match.hkl for match in matches}) == 2
+    assert all(match.error <= 0.015 for match in matches)

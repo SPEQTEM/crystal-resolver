@@ -156,3 +156,25 @@ def test_two_powder_phases_can_be_selected_from_one_pattern():
 
     assert {solution.phase_index for solution in result.solutions} == {0, 1}
     assert not result.unassigned_ring_indices
+
+
+def test_ring_positions_are_calibrated_at_bin_centers_with_subpixel_refinement():
+    center = (48.0, 48.0)
+    radii = [14.3, 23.7, 32.2]
+    image = _powder_image((96, 96), center, radii, sigma=0.9)
+    result = detect_powder_rings(
+        image,
+        "DP",
+        pixel_size=0.01,
+        center_xy=center,
+        config=PowderRingDetectionConfig(prominence_sigma=2.0),
+    )
+    detected = np.array([ring.q for ring in result.rings])
+    for radius in radii:
+        assert np.min(np.abs(detected - radius * 0.01)) < 0.002
+
+
+def test_candidate_with_no_reflections_in_observed_range_returns_no_solution():
+    result = index_powder_pattern(_ring_result([0.03, 0.04]), _simple_cubic(4.0))
+    assert not result.solutions
+    assert result.unassigned_ring_indices == (0, 1)

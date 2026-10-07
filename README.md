@@ -80,7 +80,9 @@ for solution in indexing.solutions:
     print(solution.phase_label, solution.zone_axis, solution.support_groups)
 ```
 
-Two non-collinear measured reciprocal vectors are used only to generate `(hkl1, hkl2, [uvw])` hypotheses. Each hypothesis is then tested against all measured reciprocal-vector groups. The selector can retain several solutions, including different phases, different orientations of the same phase, or both.
+Non-collinear measured reciprocal-vector pairs are screened against candidate reflections in batches and vote for distinct `(hkl1, hkl2, [uvw])` orientations. Only a bounded shortlist receives full-pattern matching: by default, at most 256 orientations per phase are evaluated, with at most 100 hypotheses returned. These limits are controlled separately by `max_orientation_candidates_per_phase` and `max_hypotheses_per_phase`.
+
+Friedel partners are aligned before averaging, and matching compares both vector signs with a one-to-one assignment that prioritizes coverage. Orientation fits preserve calibrated reciprocal lengths and angles; only rotation is refined against all assigned groups. The selector can retain several solutions, including different phases, different orientations of the same phase, or both. The shortlist is heuristic, so weak components in crowded patterns may require more seed groups or a larger orientation cap.
 
 The first implementation is deliberately geometric. Diffraction/FFT intensities are not treated as kinematic or dynamical structure-factor evidence.
 

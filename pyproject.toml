@@ -11,8 +11,8 @@ requires-python = ">=3.10"
 dependencies = [
   "numpy>=2.0",
   "scipy>=1.14",
-  "optimade>=1.2,<2",
-  "pymatgen>=2026.7",
+  "optimade[http-client]>=1.2,<2",
+  "pymatgen>=2025.10.7",
 ]
 
 [project.optional-dependencies]

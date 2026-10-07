@@ -1,13 +1,14 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from itertools import product
-from math import gcd
-from typing import Any, Sequence
+from typing import Any
 
 import numpy as np
 from optimade.adapters.structures import Structure as OptimadeStructure
 from pymatgen.core import Structure
+from scipy.optimize import linear_sum_assignment
 
 from ..models import StructureFamily
 from .reciprocal_peaks import PeakDetectionResult
@@ -19,6 +20,10 @@ class ZoneAxisIndexingConfig:
 
     Defaults are deliberately conservative prototype values and must be validated on real
     microscope data before they are treated as scientific defaults.
+
+    Seed pairs vote in orientation bins of ``orientation_merge_angle_deg``. At most
+    ``max_orientation_candidates_per_phase`` distinct seed fits receive full-pattern
+    assignment and rotation refinement. ``max_hypotheses_per_phase`` caps returned results.
     """
 
     max_miller_index: int = 8
@@ -31,7 +36,21 @@ class ZoneAxisIndexingConfig:
     min_new_support_groups: int = 2
     max_solutions: int = 6
     max_hypotheses_per_phase: int = 100
+    max_orientation_candidates_per_phase: int = 256
+    orientation_merge_angle_deg: float = 0.5
     q_margin_fraction: float = 0.10
+
+    def __post_init__(self) -> None:
+        if not 0 < self.orientation_merge_angle_deg < 90:
+            raise ValueError("orientation_merge_angle_deg must be between 0 and 90")
+        if self.max_orientation_candidates_per_phase < 1:
+            raise ValueError("max_orientation_candidates_per_phase must be positive")
+        if (
+            not np.isfinite([self.q_abs_tolerance, self.q_rel_tolerance]).all()
+            or min(self.q_abs_tolerance, self.q_rel_tolerance) < 0
+            or self.q_abs_tolerance + self.q_rel_tolerance == 0
+        ):
+            raise ValueError("q tolerances must be finite, nonnegative, and not both zero")
 
 
 @dataclass(slots=True, frozen=True)
@@ -127,16 +146,6 @@ def _canonical_hkl(hkl: tuple[int, int, int]) -> tuple[int, int, int]:
     return hkl
 
 
-def _reduce_axis(axis: np.ndarray) -> tuple[int, int, int]:
-    values = [int(round(value)) for value in axis]
-    common = 0
-    for value in values:
-        common = gcd(common, abs(value))
-    if common:
-        values = [value // common for value in values]
-    return _canonical_hkl(tuple(values))
-
-
 def _line_angle_deg(v1: np.ndarray, v2: np.ndarray) -> float:
     denominator = float(np.linalg.norm(v1) * np.linalg.norm(v2))
     if denominator <= 0:
@@ -145,20 +154,8 @@ def _line_angle_deg(v1: np.ndarray, v2: np.ndarray) -> float:
     return float(np.degrees(np.arccos(cosine)))
 
 
-def _oriented_angle_deg(v1: np.ndarray, v2: np.ndarray) -> float:
-    denominator = float(np.linalg.norm(v1) * np.linalg.norm(v2))
-    if denominator <= 0:
-        return 0.0
-    cosine = float(np.clip(np.dot(v1, v2) / denominator, -1.0, 1.0))
-    return float(np.degrees(np.arccos(cosine)))
-
-
 def _q_tolerance(q: float, config: ZoneAxisIndexingConfig) -> float:
     return max(config.q_abs_tolerance, config.q_rel_tolerance * abs(q))
-
-
-def _q_matches(observed_q: float, theoretical_q: float, config: ZoneAxisIndexingConfig) -> bool:
-    return abs(observed_q - theoretical_q) <= _q_tolerance(observed_q, config)
 
 
 def _families_to_phases(
@@ -227,15 +224,16 @@ def _observed_groups(peaks: PeakDetectionResult) -> list[_ObservedGroup]:
             members.append(partner)
 
         vectors: list[np.ndarray] = []
+        reference = np.array([float(peak.qx), float(peak.qy)], dtype=float)
         for member_index in members:
             member = detected[member_index]
-            vector, _ = _canonical_2d(
-                np.array([float(member.qx), float(member.qy)], dtype=float)
-            )
-            vectors.append(vector)
+            vector = np.array([float(member.qx), float(member.qy)], dtype=float)
+            # Align partners relative to each other before choosing a half-plane.
+            # Small shared centroid errors can put opposite vectors on the same side.
+            vectors.append(vector if np.dot(vector, reference) >= 0 else -vector)
             visited.add(member_index)
 
-        qxy = np.mean(vectors, axis=0)
+        qxy, _ = _canonical_2d(np.mean(vectors, axis=0))
         q = float(np.linalg.norm(qxy))
         if q <= 0:
             continue
@@ -267,10 +265,10 @@ def _enumerate_reflections(
     reflections: list[_Reflection] = []
 
     values = range(-max_miller_index, max_miller_index + 1)
-    for h, k, l in product(values, repeat=3):
-        if h == 0 and k == 0 and l == 0:
+    for h, k, ell in product(values, repeat=3):
+        if h == 0 and k == 0 and ell == 0:
             continue
-        hkl = _canonical_hkl((h, k, l))
+        hkl = _canonical_hkl((h, k, ell))
         if hkl in seen:
             continue
         seen.add(hkl)
@@ -283,93 +281,210 @@ def _enumerate_reflections(
     return reflections
 
 
-def _choose_second_sign(
-    g1: np.ndarray,
-    g2: np.ndarray,
-    q1: np.ndarray,
-    q2: np.ndarray,
-) -> int:
-    observed = _oriented_angle_deg(q1, q2)
-    positive = abs(_oriented_angle_deg(g1, g2) - observed)
-    negative = abs(_oriented_angle_deg(g1, -g2) - observed)
-    return 1 if positive <= negative else -1
+@dataclass(slots=True)
+class _OrientationCandidate:
+    zone_axis: tuple[int, int, int]
+    projection: np.ndarray
+    seed_group_indices: tuple[int, int]
+    seed_hkls: tuple[tuple[int, int, int], tuple[int, int, int]]
+    seed_error: float
+    voters: set[tuple[int, int]]
 
 
-def _predict_zone_pattern(
+def _orientation_candidates(
+    groups: list[_ObservedGroup],
     reflections: list[_Reflection],
-    zone_axis: tuple[int, int, int],
     *,
-    seed_g1: np.ndarray,
-    seed_g2: np.ndarray,
-    observed_q1: np.ndarray,
-    observed_q2: np.ndarray,
-) -> list[tuple[_Reflection, np.ndarray, tuple[int, int, int]]]:
-    basis_3d = np.column_stack([seed_g1, seed_g2])
-    basis_2d = np.column_stack([observed_q1, observed_q2])
-    zone = np.asarray(zone_axis, dtype=int)
-    predicted: list[tuple[_Reflection, np.ndarray, tuple[int, int, int]]] = []
+    config: ZoneAxisIndexingConfig,
+) -> list[_OrientationCandidate]:
+    """Batch length/angle screening, then vote for distinct rigid orientations.
 
-    for reflection in reflections:
-        if int(np.dot(np.asarray(reflection.hkl, dtype=int), zone)) != 0:
+    Projection rows are orthonormal: reciprocal distances and angles are preserved.
+    The quantized orientation key is used only to consolidate seed votes; the retained
+    projection is an actual seed fit, rather than a quantized or averaged transform.
+    """
+    vectors = np.array([reflection.g for reflection in reflections])
+    lengths = np.array([reflection.q for reflection in reflections])
+    hkls = np.array([reflection.hkl for reflection in reflections], dtype=int)
+    seeds = groups[: config.max_seed_groups]
+    radial_candidates = [
+        np.flatnonzero(np.abs(lengths - group.q) <= _q_tolerance(group.q, config))
+        for group in seeds
+    ]
+    bin_width = 2.0 * np.sin(np.radians(config.orientation_merge_angle_deg) / 2.0)
+    votes: dict[tuple, _OrientationCandidate] = {}
+
+    for first, group1 in enumerate(seeds):
+        indices1 = radial_candidates[first]
+        if not len(indices1):
             continue
-        coefficients, _, _, _ = np.linalg.lstsq(basis_3d, reflection.g, rcond=None)
-        projected = basis_3d @ coefficients
-        if np.linalg.norm(projected - reflection.g) > 1e-6 * max(1.0, reflection.q):
-            continue
-        qxy = basis_2d @ coefficients
-        qxy, sign = _canonical_2d(qxy)
-        hkl = tuple(int(sign * value) for value in reflection.hkl)
-        predicted.append((reflection, qxy, hkl))
-    return predicted
+        for second in range(first + 1, len(seeds)):
+            group2 = seeds[second]
+            indices2 = radial_candidates[second]
+            observed_angle = _line_angle_deg(group1.qxy, group2.qxy)
+            if not len(indices2) or observed_angle < config.min_seed_angle_deg:
+                continue
+
+            # The Cartesian products are small arrays after radial screening. No full
+            # diffraction pattern is constructed while evaluating these seed pairs.
+            i1 = np.repeat(indices1, len(indices2))
+            i2 = np.tile(indices2, len(indices1))
+            dot = np.einsum("ij,ij->i", vectors[i1], vectors[i2])
+            cosines = np.clip(np.abs(dot) / (lengths[i1] * lengths[i2]), 0.0, 1.0)
+            angles = np.degrees(np.arccos(cosines))
+            keep = np.abs(angles - observed_angle) <= config.angle_tolerance_deg
+            i1, i2, dot = i1[keep], i2[keep], dot[keep]
+            if not len(i1):
+                continue
+            axes = np.cross(hkls[i1], hkls[i2])
+            keep = np.any(axes != 0, axis=1)
+            i1, i2, dot, axes = i1[keep], i2[keep], dot[keep], axes[keep]
+            if not len(i1):
+                continue
+
+            # Choose the relative Friedel sign using the observed oriented angle.
+            sign2 = np.where(dot * np.dot(group1.qxy, group2.qxy) < 0.0, -1, 1)
+            e1 = vectors[i1] / lengths[i1, None]
+            signed_g2 = vectors[i2] * sign2[:, None]
+            x2 = np.einsum("ij,ij->i", e1, signed_g2)
+            perpendicular = signed_g2 - x2[:, None] * e1
+            y2 = np.linalg.norm(perpendicular, axis=1)
+            handedness = 1 if np.linalg.det(np.column_stack([group1.qxy, group2.qxy])) >= 0 else -1
+            e2 = perpendicular / y2[:, None] * handedness
+            y2 *= handedness
+
+            # Weighted 2-D orthogonal Procrustes has a closed-form rotation angle.
+            # The plane basis itself is orthonormal; no scale or shear is fitted.
+            w1 = 1.0 / _q_tolerance(group1.q, config) ** 2
+            w2 = 1.0 / _q_tolerance(group2.q, config) ** 2
+            a = w1 * lengths[i1] * group1.qxy[0] + w2 * (x2 * group2.qxy[0] + y2 * group2.qxy[1])
+            b = w1 * lengths[i1] * group1.qxy[1] + w2 * (x2 * group2.qxy[1] - y2 * group2.qxy[0])
+            theta = np.arctan2(b, a)
+            cosine, sine = np.cos(theta), np.sin(theta)
+            projection = np.stack(
+                [
+                    cosine[:, None] * e1 - sine[:, None] * e2,
+                    sine[:, None] * e1 + cosine[:, None] * e2,
+                ],
+                axis=1,
+            )
+            prediction1 = np.einsum("nij,nj->ni", projection, vectors[i1])
+            prediction2 = np.einsum("nij,nj->ni", projection, signed_g2)
+            error1 = np.sum((prediction1 - group1.qxy) ** 2, axis=1) * w1
+            error2 = np.sum((prediction2 - group2.qxy) ** 2, axis=1) * w2
+            keep = (error1 <= 1.0) & (error2 <= 1.0)
+            i1, i2, sign2, axes = i1[keep], i2[keep], sign2[keep], axes[keep]
+            projection = projection[keep]
+            errors = (error1 + error2)[keep]
+            if not len(i1):
+                continue
+
+            axes //= np.gcd.reduce(np.abs(axes), axis=1)[:, None]
+            first_nonzero = np.argmax(axes != 0, axis=1)
+            axis_sign = np.sign(axes[np.arange(len(axes)), first_nonzero])
+            axes *= axis_sign[:, None]
+            # M and -M predict the same Friedel lines. Use one orientation key.
+            flat = projection.reshape(-1, 6)
+            significant = np.argmax(np.abs(flat), axis=1)
+            orientation_sign = np.sign(flat[np.arange(len(flat)), significant])
+            bins = np.rint(flat * orientation_sign[:, None] / bin_width).astype(int)
+            seed_pair = (group1.index, group2.index)
+            for row in range(len(i1)):
+                zone_axis = tuple(int(value) for value in axes[row])
+                key = (zone_axis, *bins[row])
+                previous = votes.get(key)
+                if previous is not None:
+                    previous.voters.add(seed_pair)
+                    if previous.seed_error <= errors[row]:
+                        continue
+                votes[key] = _OrientationCandidate(
+                    zone_axis=zone_axis,
+                    projection=projection[row],
+                    seed_group_indices=seed_pair,
+                    seed_hkls=(
+                        reflections[i1[row]].hkl,
+                        tuple(int(sign2[row] * value) for value in hkls[i2[row]]),
+                    ),
+                    seed_error=float(errors[row]),
+                    voters=previous.voters if previous is not None else {seed_pair},
+                )
+
+    candidates = sorted(votes.values(), key=lambda item: (-len(item.voters), item.seed_error))
+    return candidates[: config.max_orientation_candidates_per_phase]
 
 
 def _match_pattern(
     groups: list[_ObservedGroup],
-    predicted: list[tuple[_Reflection, np.ndarray, tuple[int, int, int]]],
+    predicted_qxy: np.ndarray,
+    predicted_hkls: np.ndarray,
     *,
     config: ZoneAxisIndexingConfig,
 ) -> tuple[list[IndexedPeakMatch], float, float]:
-    candidates: list[tuple[float, float, int, int]] = []
-    for group_index, group in enumerate(groups):
-        tolerance = _q_tolerance(group.q, config)
-        for predicted_index, (_, qxy, _) in enumerate(predicted):
-            distance = float(np.linalg.norm(group.qxy - qxy))
-            if distance <= tolerance:
-                candidates.append((distance / tolerance, distance, group_index, predicted_index))
+    """Maximum-coverage, minimum-error one-to-one assignment of Friedel lines."""
+    if not len(predicted_qxy):
+        return [], np.inf, np.inf
+    observed = np.array([group.qxy for group in groups])
+    tolerance = np.array([_q_tolerance(group.q, config) for group in groups])
+    positive = np.sum((observed[:, None, :] - predicted_qxy[None, :, :]) ** 2, axis=2)
+    negative = np.sum((observed[:, None, :] + predicted_qxy[None, :, :]) ** 2, axis=2)
+    squared_error = np.minimum(positive, negative)
+    normalized_squared_error = squared_error / tolerance[:, None] ** 2
+    valid = normalized_squared_error <= 1.0
 
-    candidates.sort()
-    used_groups: set[int] = set()
-    used_predicted: set[int] = set()
+    # Dummy columns allow unmatched groups. A single unmatched penalty exceeds
+    # every possible sum of valid residuals, making coverage the first objective.
+    unmatched_cost = len(groups) + 1.0
+    cost = np.full((len(groups), len(predicted_qxy) + len(groups)), unmatched_cost)
+    cost[:, : len(predicted_qxy)] = np.where(
+        valid, normalized_squared_error, unmatched_cost * (len(groups) + 1.0)
+    )
+    rows, columns = linear_sum_assignment(cost)
     matches: list[IndexedPeakMatch] = []
     normalized_errors: list[float] = []
     absolute_errors: list[float] = []
-
-    for normalized, distance, group_index, predicted_index in candidates:
-        if group_index in used_groups or predicted_index in used_predicted:
+    for row, column in zip(rows, columns, strict=True):
+        if column >= len(predicted_qxy) or not valid[row, column]:
             continue
-        used_groups.add(group_index)
-        used_predicted.add(predicted_index)
-        group = groups[group_index]
-        _, qxy, hkl = predicted[predicted_index]
+        sign = 1 if positive[row, column] <= negative[row, column] else -1
+        group = groups[row]
+        qxy = sign * predicted_qxy[column]
+        error = float(np.sqrt(squared_error[row, column]))
         matches.append(
             IndexedPeakMatch(
                 group_index=group.index,
                 peak_indices=group.peak_indices,
-                hkl=hkl,
-                observed_qxy=(float(group.qxy[0]), float(group.qxy[1])),
-                predicted_qxy=(float(qxy[0]), float(qxy[1])),
-                error=distance,
+                hkl=tuple(int(value) for value in sign * predicted_hkls[column]),
+                observed_qxy=tuple(float(value) for value in group.qxy),
+                predicted_qxy=tuple(float(value) for value in qxy),
+                error=error,
             )
         )
-        normalized_errors.append(normalized)
-        absolute_errors.append(distance)
-
-    rms = float(np.sqrt(np.mean(np.square(absolute_errors)))) if absolute_errors else np.inf
-    normalized_rms = (
-        float(np.sqrt(np.mean(np.square(normalized_errors)))) if normalized_errors else np.inf
-    )
-    matches.sort(key=lambda match: match.group_index)
+        normalized_errors.append(float(normalized_squared_error[row, column]))
+        absolute_errors.append(error**2)
+    rms = float(np.sqrt(np.mean(absolute_errors))) if matches else np.inf
+    normalized_rms = float(np.sqrt(np.mean(normalized_errors))) if matches else np.inf
     return matches, rms, normalized_rms
+
+
+def _refine_rotation(
+    projection: np.ndarray,
+    matches: list[IndexedPeakMatch],
+    *,
+    config: ZoneAxisIndexingConfig,
+) -> np.ndarray:
+    """Refine only the in-plane rotation against all assigned groups."""
+    observed = np.array([match.observed_qxy for match in matches])
+    predicted = np.array([match.predicted_qxy for match in matches])
+    weights = np.array(
+        [1.0 / _q_tolerance(float(np.linalg.norm(vector)), config) ** 2 for vector in observed]
+    )
+    a = float(np.sum(weights[:, None] * predicted * observed))
+    b = float(
+        np.sum(weights * (predicted[:, 0] * observed[:, 1] - predicted[:, 1] * observed[:, 0]))
+    )
+    theta = np.arctan2(b, a)
+    rotation = np.array([[np.cos(theta), -np.sin(theta)], [np.sin(theta), np.cos(theta)]])
+    return rotation @ projection
 
 
 def _build_phase_hypotheses(
@@ -381,114 +496,64 @@ def _build_phase_hypotheses(
 ) -> list[ZoneAxisHypothesis]:
     if len(groups) < 2:
         return []
-
-    q_max = max(group.q for group in groups) * (1.0 + config.q_margin_fraction)
+    q_max = max(
+        max(group.q for group in groups) * (1.0 + config.q_margin_fraction),
+        max(group.q + _q_tolerance(group.q, config) for group in groups),
+    )
     reflections = _enumerate_reflections(
-        phase.structure,
-        q_max=q_max,
-        max_miller_index=config.max_miller_index,
+        phase.structure, q_max=q_max, max_miller_index=config.max_miller_index
     )
     if len(reflections) < 2:
         return []
-
-    seed_groups = groups[: config.max_seed_groups]
-    reflection_candidates: dict[int, list[_Reflection]] = {
-        group.index: [
-            reflection
-            for reflection in reflections
-            if _q_matches(group.q, reflection.q, config)
-        ]
-        for group in seed_groups
-    }
-
-    deduplicated: dict[
-        tuple[int, tuple[int, int, int], frozenset[int]], ZoneAxisHypothesis
-    ] = {}
-
-    for first in range(len(seed_groups)):
-        group1 = seed_groups[first]
-        for second in range(first + 1, len(seed_groups)):
-            group2 = seed_groups[second]
-            observed_line_angle = _line_angle_deg(group1.qxy, group2.qxy)
-            if observed_line_angle < config.min_seed_angle_deg:
-                continue
-
-            for reflection1 in reflection_candidates[group1.index]:
-                for reflection2 in reflection_candidates[group2.index]:
-                    axis_raw = np.cross(
-                        np.asarray(reflection1.hkl, dtype=int),
-                        np.asarray(reflection2.hkl, dtype=int),
-                    )
-                    if not np.any(axis_raw):
-                        continue
-                    theoretical_line_angle = _line_angle_deg(reflection1.g, reflection2.g)
-                    if abs(theoretical_line_angle - observed_line_angle) > config.angle_tolerance_deg:
-                        continue
-
-                    zone_axis = _reduce_axis(axis_raw)
-                    second_sign = _choose_second_sign(
-                        reflection1.g,
-                        reflection2.g,
-                        group1.qxy,
-                        group2.qxy,
-                    )
-                    seed_g1 = reflection1.g
-                    seed_g2 = second_sign * reflection2.g
-                    seed_hkl2 = tuple(second_sign * value for value in reflection2.hkl)
-
-                    predicted = _predict_zone_pattern(
-                        reflections,
-                        zone_axis,
-                        seed_g1=seed_g1,
-                        seed_g2=seed_g2,
-                        observed_q1=group1.qxy,
-                        observed_q2=group2.qxy,
-                    )
-                    matches, rms, normalized_rms = _match_pattern(
-                        groups,
-                        predicted,
-                        config=config,
-                    )
-                    if len(matches) < config.min_support_groups:
-                        continue
-
-                    matched_groups = frozenset(match.group_index for match in matches)
-                    score = float(len(matches) * np.exp(-0.5 * normalized_rms**2))
-                    hypothesis = ZoneAxisHypothesis(
-                        phase_index=phase_index,
-                        phase_label=phase.label,
-                        formula=phase.formula,
-                        zone_axis=zone_axis,
-                        matches=matches,
-                        seed_group_indices=(group1.index, group2.index),
-                        seed_hkls=(reflection1.hkl, seed_hkl2),
-                        rms_q_error=rms,
-                        normalized_rms_error=normalized_rms,
-                        matched_fraction=len(matches) / len(groups),
-                        score=score,
-                    )
-                    key = (phase_index, zone_axis, matched_groups)
-                    previous = deduplicated.get(key)
-                    if previous is None or (
-                        hypothesis.support_groups,
-                        -hypothesis.normalized_rms_error,
-                        hypothesis.score,
-                    ) > (
-                        previous.support_groups,
-                        -previous.normalized_rms_error,
-                        previous.score,
-                    ):
-                        deduplicated[key] = hypothesis
-
-    hypotheses = list(deduplicated.values())
-    hypotheses.sort(
+    orientations = _orientation_candidates(groups, reflections, config=config)
+    vectors = np.array([reflection.g for reflection in reflections])
+    hkls = np.array([reflection.hkl for reflection in reflections], dtype=int)
+    zone_patterns: dict[tuple[int, int, int], tuple[np.ndarray, np.ndarray]] = {}
+    deduplicated: dict[tuple, ZoneAxisHypothesis] = {}
+    for orientation in orientations:
+        axis = orientation.zone_axis
+        if axis not in zone_patterns:
+            in_zone = hkls @ np.asarray(axis) == 0
+            zone_patterns[axis] = (vectors[in_zone], hkls[in_zone])
+        zone_vectors, zone_hkls = zone_patterns[axis]
+        projection = orientation.projection
+        matches, rms, normalized_rms = _match_pattern(
+            groups, zone_vectors @ projection.T, zone_hkls, config=config
+        )
+        if len(matches) < config.min_support_groups:
+            continue
+        refined = _refine_rotation(projection, matches, config=config)
+        refined_matches, refined_rms, refined_normalized_rms = _match_pattern(
+            groups, zone_vectors @ refined.T, zone_hkls, config=config
+        )
+        if (len(refined_matches), -refined_normalized_rms) > (len(matches), -normalized_rms):
+            matches, rms, normalized_rms = refined_matches, refined_rms, refined_normalized_rms
+        hypothesis = ZoneAxisHypothesis(
+            phase_index=phase_index,
+            phase_label=phase.label,
+            formula=phase.formula,
+            zone_axis=axis,
+            matches=matches,
+            seed_group_indices=orientation.seed_group_indices,
+            seed_hkls=orientation.seed_hkls,
+            rms_q_error=rms,
+            normalized_rms_error=normalized_rms,
+            matched_fraction=len(matches) / len(groups),
+            score=float(len(matches) * np.exp(-0.5 * normalized_rms**2)),
+        )
+        key = (axis, hypothesis.matched_group_indices)
+        previous = deduplicated.get(key)
+        if previous is None or hypothesis.normalized_rms_error < previous.normalized_rms_error:
+            deduplicated[key] = hypothesis
+    hypotheses = sorted(
+        deduplicated.values(),
         key=lambda hypothesis: (
             -hypothesis.support_groups,
             hypothesis.normalized_rms_error,
             -hypothesis.score,
             hypothesis.phase_index,
             hypothesis.zone_axis,
-        )
+        ),
     )
     return hypotheses[: config.max_hypotheses_per_phase]
 
@@ -545,8 +610,11 @@ def index_zone_axes(
     """Index one or more phases/orientations from calibrated reciprocal-space peaks.
 
     Two non-collinear observed reciprocal vectors generate candidate ``(hkl1, hkl2, [uvw])``
-    assignments for each supplied phase. Each candidate predicts the complete zero-order
-    reciprocal lattice in detector coordinates and is scored against *all* observed peaks.
+    assignments using batched length/angle screening. Distinct rigid orientations receive
+    seed-pair votes; a bounded shortlist predicts the zero-order reciprocal lattice and is
+    scored against all observed groups using one-to-one Friedel-invariant assignment.
+    In-plane rotation is refined against the assigned groups. The calibrated reciprocal
+    lengths and angles are preserved: scale and shear are never fitted.
 
     Multiple hypotheses are then selected by incremental peak coverage, so the returned
     ``solutions`` may contain different phases, different orientations of the same phase,
@@ -597,10 +665,7 @@ def index_zone_axes(
     )
 
     covered_peak_indices = {
-        index
-        for group in groups
-        if group.index in covered_groups
-        for index in group.peak_indices
+        index for group in groups if group.index in covered_groups for index in group.peak_indices
     }
     unassigned = tuple(
         index for index in range(len(peaks.peaks)) if index not in covered_peak_indices

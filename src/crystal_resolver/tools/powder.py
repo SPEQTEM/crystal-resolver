@@ -171,9 +171,7 @@ def _prepare_image(
         centered = image - np.mean(image)
         wy = np.hanning(image.shape[0])
         wx = np.hanning(image.shape[1])
-        spectrum = np.abs(
-            np.fft.fftshift(np.fft.fft2(centered * wy[:, None] * wx[None, :]))
-        )
+        spectrum = np.abs(np.fft.fftshift(np.fft.fft2(centered * wy[:, None] * wx[None, :])))
         center = (float(image.shape[1] // 2), float(image.shape[0] // 2))
         return spectrum, center, "fft_origin"
     center = ((image.shape[1] - 1) / 2.0, (image.shape[0] - 1) / 2.0)
@@ -262,7 +260,7 @@ def _radial_mean_profile(
         out=np.zeros_like(sums, dtype=float),
         where=counts > 0,
     )
-    coordinate = np.arange(len(profile), dtype=float) * bin_width
+    coordinate = (np.arange(len(profile), dtype=float) + 0.5) * bin_width
     return coordinate, profile, counts.astype(float), effective_step
 
 
@@ -273,8 +271,9 @@ def _profile_sharpness(profile: np.ndarray, config: PowderRingDetectionConfig) -
     background = ndimage.gaussian_filter1d(smooth, config.background_sigma_bins)
     residual = smooth - background
     derivative = np.diff(residual)
-    scale = float(np.mean(np.abs(residual))) + np.finfo(float).eps
-    return float(np.mean(np.square(derivative)) / (scale * scale))
+    # Image intensities are fixed across candidate centers. Normalizing each
+    # candidate by its own residual amplifies weak, mostly background profiles.
+    return float(np.mean(np.square(derivative)))
 
 
 def _search_center_on_image(
@@ -289,16 +288,29 @@ def _search_center_on_image(
     config: PowderRingDetectionConfig,
 ) -> tuple[float, float]:
     cx0, cy0 = initial_center
+    fine_radius = max(coarse_step, 2.0 * fine_step)
+    margin = search_radius + fine_radius
+    sx, sy = reciprocal_step_xy or (1.0, 1.0)
+    # Compare the same fully contained radial interval for every candidate center.
+    # Sparse corner bins otherwise produce sharp truncation artifacts that can beat
+    # the real rings, particularly when the beam-stop mask changes their occupancy.
+    max_radius = min(
+        (cx0 - margin) * sx,
+        (image.shape[1] - 1 - cx0 - margin) * sx,
+        (cy0 - margin) * sy,
+        (image.shape[0] - 1 - cy0 - margin) * sy,
+    )
 
     def evaluate(cx: float, cy: float) -> float:
-        _, profile, _, _ = _radial_mean_profile(
+        coordinate, profile, counts, _ = _radial_mean_profile(
             image,
             (cx, cy),
             mask=mask,
             reciprocal_step_xy=reciprocal_step_xy,
             radial_bin_px=config.radial_bin_px,
         )
-        return _profile_sharpness(profile, config)
+        selected = (coordinate <= max_radius) & (counts > 0)
+        return _profile_sharpness(profile[selected], config)
 
     best = (cx0, cy0)
     best_score = evaluate(*best)
@@ -311,7 +323,6 @@ def _search_center_on_image(
                 best_score = score
                 best = candidate
 
-    fine_radius = max(coarse_step, 2.0 * fine_step)
     offsets = np.arange(-fine_radius, fine_radius + 0.5 * fine_step, fine_step)
     bx, by = best
     for dy in offsets:
@@ -480,14 +491,20 @@ def detect_powder_rings(
         distance=config.min_ring_distance_bins,
     )
     widths = (
-        signal.peak_widths(residual, peak_indices, rel_height=0.5)[0]
-        if len(peak_indices)
-        else []
+        signal.peak_widths(residual, peak_indices, rel_height=0.5)[0] if len(peak_indices) else []
     )
 
     rings: list[PowderRing] = []
     for position, peak_index in enumerate(peak_indices):
-        radial_value = float(coordinate[peak_index])
+        offset = 0.0
+        if 0 < peak_index < len(residual) - 1:
+            left, middle, right = residual[peak_index - 1 : peak_index + 2]
+            curvature = left - 2.0 * middle + right
+            if curvature < 0:
+                offset = float(np.clip(0.5 * (left - right) / curvature, -0.5, 0.5))
+        radial_value = float(
+            coordinate[peak_index] + offset * config.radial_bin_px * effective_step
+        )
         prominence = float(properties["prominences"][position])
         coverage = _angular_coverage(
             clipped,
@@ -585,11 +602,20 @@ def _families_to_phases(
 def _predicted_powder_rings(structure: Structure, q_max: float) -> list[_PredictedRing]:
     # XRDCalculator is used only as a convenient structure-factor/systematic-absence filter
     # and hkl-family generator. X-ray intensities themselves are deliberately ignored.
-    wavelength = min(1.0, 1.8 / max(q_max, 1e-6))
+    reciprocal_points = structure.lattice.reciprocal_lattice_crystallographic.get_points_in_sphere(
+        [[0, 0, 0]], [0, 0, 0], q_max
+    )
+    if not any(point[1] > 0 for point in reciprocal_points):
+        return []
+    wavelength = min(1.0, 1.0 / max(q_max, 1e-6))
+    # Restrict computation to the requested q interval. A full 180-degree pattern
+    # can hit the Lorentz-factor singularity and suppress all lower-angle lines
+    # during Pymatgen's relative-intensity filtering, even with scaled=False.
+    two_theta_max = float(np.degrees(2.0 * np.arcsin(wavelength * q_max / 2.0)))
     pattern = XRDCalculator(wavelength=wavelength).get_pattern(
         structure,
         scaled=False,
-        two_theta_range=None,
+        two_theta_range=(0.0, two_theta_max),
     )
     predicted: list[_PredictedRing] = []
     for d, entries in zip(pattern.d_hkls, pattern.hkls, strict=True):

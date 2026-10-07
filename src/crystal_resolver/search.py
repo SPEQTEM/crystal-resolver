@@ -22,7 +22,6 @@ COMMON_STRUCTURE_FIELDS: tuple[str, ...] = (
     "dimension_types",
     "nperiodic_dimensions",
     "structure_features",
-    "optimization_type",
     "immutable_id",
     "last_modified",
 )
@@ -98,31 +97,47 @@ class OptimadeSearch:
             kwargs["base_urls"] = base_urls
         else:
             if self.include_providers:
-                kwargs["include_providers"] = list(self.include_providers)
-            if self.exclude_providers:
-                kwargs["exclude_providers"] = list(self.exclude_providers)
+                kwargs["include_providers"] = [
+                    provider for provider in self.include_providers if provider != "cod"
+                ]
+            # COD uses its own supported formula filter in the enrichment request.
+            kwargs["exclude_providers"] = list(
+                dict.fromkeys((*(self.exclude_providers or ()), "cod"))
+            )
         return OptimadeClient(**kwargs)
 
     def search_formula(self, formula: str) -> tuple[str, list[CandidateRecord]]:
         normalized, filter_string = exact_formula_filter(formula)
 
-        client = self._client()
-        common_result = client.get(
-            filter=filter_string,
-            endpoint="structures",
-            response_fields=list(COMMON_STRUCTURE_FIELDS),
+        records: list[CandidateRecord] = []
+        if self.include_providers is None or any(
+            provider != "cod" for provider in self.include_providers
+        ):
+            client = self._client()
+            common_result = client.get(
+                filter=filter_string,
+                endpoint="structures",
+                response_fields=list(COMMON_STRUCTURE_FIELDS),
+            )
+            records = _records_from_client_result(common_result, filter_string)
+
+        include_cod = (
+            (self.include_providers is None or "cod" in self.include_providers)
+            and "cod" not in (self.exclude_providers or ())
         )
-        records = _records_from_client_result(common_result, filter_string)
+        if not include_cod:
+            return normalized, records
 
         # COD is intentionally enriched in a second request. Provider-specific fields are
         # not portable response fields and should not be sent to unrelated databases.
+        cod_filter = f'chemical_formula_hill = "{normalized}"'
         cod_client = self._client(base_urls=[COD_BASE_URL])
         cod_result = cod_client.get(
-            filter=filter_string,
+            filter=cod_filter,
             endpoint="structures",
             response_fields=[*COMMON_STRUCTURE_FIELDS, *COD_FIELDS],
         )
-        enriched_cod = _records_from_client_result(cod_result, filter_string)
+        enriched_cod = _records_from_client_result(cod_result, cod_filter)
 
         # Replace the federated COD projection with the richer COD projection.
         non_cod = [record for record in records if record.provider != "cod"]
