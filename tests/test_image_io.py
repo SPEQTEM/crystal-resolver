@@ -85,3 +85,33 @@ def test_complex_fft_is_not_silently_cast_to_real(tmp_path):
     np.save(path, np.ones((3, 4), dtype=complex))
     with pytest.raises(ValueError, match="Complex FFT"):
         load_2d_image(path)
+
+
+def test_enriched_tiff_reads_reciprocal_units_and_header(tmp_path):
+    tifffile = pytest.importorskip("tifffile")
+    from crystal_resolver.image_io import read_tiff_metadata
+
+    xml = '''<Metadata xmlns="urn:fei:test">
+    <Acquisition><AcquisitionDatetime>2026-06-23T14:39:20+02:00</AcquisitionDatetime></Acquisition>
+    <BinaryResult><PixelSize><X unit="m¯¹" unitPrefixPower="-1">6940835.5</X>
+    <Y unit="m¯¹" unitPrefixPower="-1">7000000</Y></PixelSize></BinaryResult>
+    <Detectors><ImagingDetector><ExposureTime>1</ExposureTime></ImagingDetector></Detectors>
+    </Metadata>'''
+    path = tmp_path / "adorned.tiff"
+    data = np.arange(20, dtype=np.uint16).reshape(4, 5)
+    encoded = xml.encode("utf-8")
+    tifffile.imwrite(path, data, extratags=[(34683, "B", len(encoded), encoded, False)])
+    loaded = load_2d_image(path)
+    np.testing.assert_array_equal(loaded.data, data)
+    assert loaded.pixel_size_xy("DP") == pytest.approx((.00069408355, .0007))
+    assert loaded.pixel_size_xy("TEM") is None
+    axes, metadata = read_tiff_metadata(path)
+    assert axes == loaded.axes
+    assert metadata["acquisition_datetime"] == "2026-06-23T14:39:20+02:00"
+
+
+def test_plain_tiff_does_not_guess_microscope_calibration(tmp_path):
+    tifffile = pytest.importorskip("tifffile")
+    path = tmp_path / "plain.tiff"
+    tifffile.imwrite(path, np.zeros((4, 5), dtype=np.uint16))
+    assert load_2d_image(path).pixel_size_xy("DP") is None

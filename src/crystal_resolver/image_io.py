@@ -2,10 +2,79 @@
 
 from __future__ import annotations
 
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
+
+
+@lru_cache(maxsize=1)
+def _unit_registry():
+    from pint import UnitRegistry
+
+    return UnitRegistry()
+
+
+def read_tiff_metadata(path: str | Path) -> tuple[tuple[dict, ...], dict]:
+    """Read Thermo Fisher's enriched TIFF XML without loading image pixels.
+
+    The explicit PixelSize unit is authoritative. ``unitPrefixPower`` is retained
+    in the XML, but is not applied as another numeric multiplier: these exports
+    already express reciprocal-metre values in the PixelSize text.
+    Ordinary TIFFs have no microscopy calibration assigned by this reader.
+    """
+    try:
+        import tifffile
+    except ImportError as exc:
+        raise RuntimeError("TIFF loading requires pip install -e '.[notebook]'") from exc
+    with tifffile.TiffFile(path) as tiff:
+        page = tiff.pages[0]
+        tag = page.tags.get(34683)  # FEI_TITAN / AutoScript TEM enriched header
+        if tag is None:
+            return (), {}
+        xml = tag.value
+        if isinstance(xml, bytes):
+            xml = xml.decode("utf-8").rstrip("\x00")
+        root = ET.fromstring(xml)
+        # Handle both default-namespaced and unqualified Thermo Fisher exports.
+        for element in root.iter():
+            element.tag = element.tag.rsplit("}", 1)[-1]
+        fields = {}
+
+        def collect(element, prefix=""):
+            key = f"{prefix}/{element.tag}" if prefix else element.tag
+            if len(element) == 0 and element.text:
+                fields[key] = element.text.strip()
+            for child in element:
+                collect(child, key)
+
+        collect(root)
+        properties = {
+            item.attrib["name"]: item.attrib.get("value")
+            for item in root.iter("CustomProperty") if "name" in item.attrib
+        }
+        metadata = {
+            "ThermoFisher": fields,
+            "CustomProperties": properties,
+            "acquisition_datetime": root.findtext("Acquisition/AcquisitionDatetime"),
+            "exposure_seconds": root.findtext("Detectors/ImagingDetector/ExposureTime"),
+            "original_xml": xml,
+        }
+        axes = []
+        for name, index in (("Y", 0), ("X", 1)):
+            element = root.find(f"BinaryResult/PixelSize/{name}")
+            if element is None or not element.text or not element.attrib.get("unit"):
+                return (), metadata
+            unit = element.attrib["unit"]
+            unit = unit.replace("¯¹", "^-1").replace("⁻¹", "^-1").replace("µ", "u")
+            scale = float(element.text)
+            if not np.isfinite(scale) or scale <= 0:
+                raise ValueError("TIFF PixelSize must be finite and positive")
+            axes.append({"name": name.lower(), "index_in_array": index,
+                         "scale": scale, "units": unit})
+        return tuple(axes), metadata
 
 
 @dataclass(slots=True)
@@ -20,9 +89,9 @@ class LoadedImage:
             raise ValueError("image_kind must be 'DP' or 'TEM'")
         if len(self.axes) != 2:
             return None
-        from pint import DimensionalityError, UndefinedUnitError, UnitRegistry
+        from pint import DimensionalityError, UndefinedUnitError
 
-        registry = UnitRegistry()
+        registry = _unit_registry()
         target = "1 / angstrom" if image_kind.upper() == "DP" else "angstrom"
         by_index = {axis["index_in_array"]: axis for axis in self.axes}
         steps = []
@@ -120,6 +189,13 @@ def load_2d_image(
         finally:
             for handle in handles.values():
                 handle.close()
+    elif suffix in {".tif", ".tiff"}:
+        import tifffile
+
+        axes, metadata = read_tiff_metadata(path)
+        array = tifffile.imread(path)
+        if array.ndim == 3 and array.shape[-1] in (3, 4):
+            array = array[..., :3].mean(axis=-1)
     elif suffix == ".npy":
         array = np.load(path)
     elif suffix == ".npz":

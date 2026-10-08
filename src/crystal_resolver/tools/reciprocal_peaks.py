@@ -88,9 +88,7 @@ def _prepare_analysis_image(
         centered = image - np.mean(image)
         wy = np.hanning(image.shape[0])
         wx = np.hanning(image.shape[1])
-        spectrum = np.abs(
-            np.fft.fftshift(np.fft.fft2(centered * wy[:, None] * wx[None, :]))
-        )
+        spectrum = np.abs(np.fft.fftshift(np.fft.fft2(centered * wy[:, None] * wx[None, :])))
         center = (float(image.shape[1] // 2), float(image.shape[0] // 2))
         return spectrum, center, "fft_origin"
     return image, ((image.shape[1] - 1) / 2.0, (image.shape[0] - 1) / 2.0), "image_center"
@@ -117,9 +115,7 @@ def _candidate_maxima(
     response = smooth - background
 
     sigma = _robust_sigma(response)
-    threshold = float(np.median(response)) + threshold_sigma * max(
-        sigma, np.finfo(float).eps
-    )
+    threshold = float(np.median(response)) + threshold_sigma * max(sigma, np.finfo(float).eps)
     size = 2 * min_distance_px + 1
     maxima = response == ndimage.maximum_filter(response, size=size, mode="nearest")
     maxima &= response > threshold
@@ -191,9 +187,7 @@ def _symmetry_score(
     partners = np.argmin(distances, axis=1)
     best = distances[np.arange(len(points)), partners]
     matched = best <= tolerance
-    score = float(
-        np.sum(np.exp(-np.square(best[matched] / max(tolerance, 1e-9))))
-    )
+    score = float(np.sum(np.exp(-np.square(best[matched] / max(tolerance, 1e-9)))))
 
     pairs: list[tuple[int, int]] = []
     seen: set[tuple[int, int]] = set()
@@ -315,8 +309,8 @@ def _infer_beam_stop_mask(
 def _masked(mask: np.ndarray | None, x: float, y: float) -> bool:
     if mask is None:
         return False
-    xi = int(round(x))
-    yi = int(round(y))
+    xi = round(x)
+    yi = round(y)
     if yi < 0 or yi >= mask.shape[0] or xi < 0 or xi >= mask.shape[1]:
         return True
     return bool(mask[yi, xi])
@@ -331,17 +325,19 @@ def _apply_friedel_filter(
     center_exclusion_radius_px: float,
 ) -> tuple[list[ReciprocalPeak], list[ReciprocalPeak]]:
     cx, cy = center_xy
+    masked = [p for p in peaks if _masked(observable_mask, p.x, p.y)]
     usable = [
         p
         for p in peaks
-        if np.hypot(p.x - cx, p.y - cy) >= center_exclusion_radius_px
+        if not _masked(observable_mask, p.x, p.y)
+        and np.hypot(p.x - cx, p.y - cy) >= center_exclusion_radius_px
     ]
     if not usable:
-        return [], []
+        return [], masked
 
     points = np.array([[p.x, p.y] for p in usable], dtype=float)
     kept: list[ReciprocalPeak] = []
-    rejected: list[ReciprocalPeak] = []
+    rejected: list[ReciprocalPeak] = masked
 
     for i, peak in enumerate(usable):
         expected = np.array([2.0 * cx - peak.x, 2.0 * cy - peak.y])

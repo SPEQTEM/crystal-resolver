@@ -136,3 +136,23 @@ def test_peak_is_kept_when_friedel_partner_is_behind_beam_stop():
 
     assert len(result.peaks) == 1
     assert result.peaks[0].friedel_status == "occluded"
+
+
+def test_explicit_mask_excludes_shadow_maxima_before_friedel_matching():
+    image = np.full((64, 64), 10.0)
+    _gaussian_spot(image, 20, 32)
+    _gaussian_spot(image, 44, 32)
+    mask = np.zeros_like(image, dtype=bool)
+    mask[28:37, 40:49] = True
+    result = detect_reciprocal_peaks(
+        image,
+        "DP",
+        center_xy=(32, 32),
+        beam_stop_mask=mask,
+        threshold_sigma=3.0,
+        min_distance_px=3,
+    )
+    assert len(result.peaks) == 1
+    assert abs(result.peaks[0].x - 20) < 1
+    assert result.peaks[0].friedel_status == "occluded"
+    assert any(abs(p.x - 44) < 1 for p in result.rejected_peaks)

@@ -22,6 +22,7 @@ dev = [
 ]
 notebook = [
   "imageio>=2.35",
+  "tifffile>=2024.8.30",
   "rosettasciio[hdf5]>=0.15",
   "ipykernel>=6",
   "jupyterlab>=4",
