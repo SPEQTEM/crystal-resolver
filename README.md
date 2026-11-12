@@ -104,7 +104,9 @@ for ring in rings.rings:
     print(ring.q, ring.d_angstrom, ring.angular_coverage)
 ```
 
-The powder detector does not call the spot detector. In DP mode it estimates the diffraction center by searching for the center that makes the azimuthally integrated radial profile maximally sharp. A supplied mask marks inaccessible pixels such as the beam stop; masked sectors simply do not contribute to radial integration.
+The powder detector does not call the spot detector. In DP mode it first searches a downsampled image for a sharp radial profile, then refines the center at native pixel resolution using up to three strong, separated rings. Ring selection excludes `min_radius_px`, requires angular support, and stays fixed during refinement. Each ring contributes sharpness relative to its value at the initial estimate, so one bright ring does not dominate. Independent ring centers must agree within `center_ring_agreement_px` (default 2 original pixels); a consistent pair can reject a third outlier. The final center must preserve each accepted ring’s sharpness within a 1% numerical tolerance. With fewer than two agreeing rings, the initial estimate is retained. A supplied mask marks inaccessible pixels such as the beam stop, and normalized convolution prevents masked values leaking into the downsampled image.
+
+`result.center_refinement` reports the initial estimate, selected ring radii, independently fitted centers, agreement indices, per-ring sharpness ratios, and status (`accepted`, `accepted_subset`, `insufficient_rings`, `rings_disagree`, or `disabled`). The refinement is configured through `center_refine_rings` (default 3; 0 disables it) and `center_refine_radius_px` (optional local search extent). Manual `center_xy=(x, y)` bypasses automatic centering; TEM inputs retain the exact FFT origin. Synthetic validation does not establish accuracy on a particular experimental pattern.
 
 Detected 1-D radial maxima are retained as powder rings only when the signal covers a configurable fraction of the observable circumference. This prevents a few isolated crystalline spots from being treated automatically as a continuous powder ring.
 
@@ -131,6 +133,50 @@ Set `PowderIndexingConfig(q_range=(q_min, q_max))` to score all predicted lines 
 For a background scale tied to measured peak widths, `PowderRingDetectionConfig(background_max_peak_leakage=0.10)` estimates a typical half-prominence peak FWHM and sets the Gaussian background σ to about 4.23 times that width. For an isolated Gaussian peak, this retains 10% of peak height in the smoothed background; it is a scale-separation criterion, not a universal physical scattering model or a bound for crowded peaks. The median excludes widths greater than three times the initial median. The dimensionless rule is independent of reciprocal calibration. The result reports `background_peak_fwhm_bins` and `background_sigma_bins_used`; when no width is available, it reports `None` and falls back to `background_sigma_bins`. Alternatively, `background_sigma_fraction` sets σ as a fraction of the full profile length; the two adaptive modes are mutually exclusive. For peak-contaminated backgrounds, `background_method="snip"` applies second-order SNIP clipping with decreasing windows. Its maximum half-window is `background_snip_half_window_fwhm` (default 3) times the estimated typical peak FWHM, with a fixed-bin fallback when no width is found. The result reports `background_half_window_bins_used` instead of a Gaussian sigma. Missing masked annuli are interpolated before background processing rather than treated as zero-intensity observations. The niobium oxide notebook uses this method, displays Gaussian/SNIP comparisons and weak-peak zooms, and uses a 1.5-noise prominence threshold with angular-support filtering. Its width cutoff is three times the estimated typical FWHM. The SNIP window multiplier is tunable, not a universal physical constant.
 
 Center estimation retains its existing smoothing and search settings. Noise estimation retains the local high-pass scale so the broad residual baseline does not suppress weak peaks.
+
+## Element-based phase and transition workflow
+
+Two standalone scripts in [`py_files/`](py_files/) implement a reviewable, non-agent workflow:
+
+1. Rank database structures containing exactly the supplied elements against a calibrated low-temperature profile, and fit an exploratory mixture.
+2. Compare selected low- and high-temperature CIFs and export predicted transition reflections and merged d-spacing windows.
+
+For example, use the radial-profile archive created by `radial_profiles_vs_temperature.py`:
+
+```bash
+.venv/bin/python py_files/identify_low_temperature_phases.py \
+  results/radial_profiles_Serie1_450-850-450/radial_profiles.npz \
+  --elements Nb O --output-dir results/low_temperature_phases
+
+.venv/bin/python py_files/compare_transition_reflections.py \
+  results/low_temperature_phases/candidate_structures/phase_0000.cif \
+  path/to/selected_high_temperature_structure.cif \
+  --q-min 0.16 --q-max 0.68 --output-dir results/transition_reflections
+```
+
+The first script selects the lowest-temperature NPZ frame by default. It writes candidate rankings, CIFs, an exploratory mixture fit, and formula-level fraction proxies. Review the candidate phases before choosing a pair for the second script. Predicted powder intensities are only qualitative priors for electron diffraction; the mixture fractions are not calibrated phase abundances, and diffraction does not directly measure oxidation state.
+
+To reuse a matching local database cache without network requests, pass `--database-cache-dir .cache/niobium_oxide_emd --offline` to the first script. In the transition report, multiple low-temperature reflections matched to one high-temperature reflection are labeled as merging, rather than as independent one-to-one disappearances.
+
+For temperature-dependent fitting inside selected d-spacing ROIs, run:
+
+```bash
+.venv/bin/python py_files/profile_analysis.py \
+  results/radial_profiles_Serie1_450-850-450/radial_profiles.npz \
+  --output-dir results/profile_analysis_Serie1
+```
+
+By default, the script analyzes 2.3–2.6 Å and 3.1–3.7 Å, discovers component seeds from cold/hot averages, fits multiple Voigt peaks plus a quadratic baseline in each frame, and saves `peak_tracks.csv`, heating/cooling ROI plots, and cold/hot fit overlays. It also plots fitted height and area versus temperature, setting values to zero when a component fails detection, and plots fitted d-spacing positions for detected components only. The detection flag requires both area significance and improved refitted-model AICc when a component is removed; height significance is reported separately. Component fractions are relative to the fitted peak area within each ROI, not phase fractions. Check the fit overlays and residual quality before interpreting a component as a transition reflection, especially where phases overlap.
+
+For tracking against SNIP-background-subtracted profiles normalized independently within each frame and ROI, run:
+
+```bash
+.venv/bin/python py_files/track_normalized_roi_peaks.py \
+  results/radial_profiles_serie4_450-850-450_post_annealing/radial_profiles.npz \
+  --output-dir results/radial_profiles_serie4_450-850-450_post_annealing/normalized_snip_analysis
+```
+
+This workflow fits a linear baseline to each normalized ROI and tracks peaks near 2.445, 2.482, and 2.54 Å in 2.3–2.62 Å, and 3.227, 3.434, 3.545, and 3.634 Å in 3.1–3.7 Å. The first ROI seeds include the weak third feature observed in the June 2026 thick-series cold average. Second-ROI centers are grounded in the June/Serie4 profiles and the notebook's approximate 3.21, 3.42, 3.545–3.56, and 3.615 Å positions; center bounds are tighter than ±0.1 Å. It writes normalized heating/cooling maps, height/area tracks (with separately zeroed columns for undetected peaks), fitted peak positions, fit overlays, and `peak_tracks.csv`. Per-ROI normalization preserves peak-shape/position comparisons but removes absolute intensity changes between frames.
 
 ## Installation
 

@@ -1,14 +1,14 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
 from optimade.adapters.structures import Structure as OptimadeStructure
 from pymatgen.analysis.diffraction.xrd import XRDCalculator
 from pymatgen.core import Structure
-from scipy import ndimage, signal
+from scipy import ndimage, optimize, signal
 
 from ..models import StructureFamily
 
@@ -24,6 +24,9 @@ class PowderRingDetectionConfig:
     center_coarse_step_px: float = 2.0
     center_fine_step_px: float = 0.5
     center_search_max_size: int = 384
+    center_refine_rings: int = 3
+    center_refine_radius_px: float | None = None
+    center_ring_agreement_px: float = 2.0
     radial_bin_px: float = 1.0
     radial_smoothing_sigma: float = 1.0
     background_method: str = "gaussian"
@@ -53,6 +56,19 @@ class PowderRing:
 
 
 @dataclass(slots=True)
+class PowderCenterRefinement:
+    """Native-pixel ring agreement audit; an unsuccessful refinement retains its seed."""
+
+    status: str
+    seed_xy: tuple[float, float]
+    ring_radii_px: tuple[float, ...] = ()
+    ring_centers_xy: tuple[tuple[float, float], ...] = ()
+    agreeing_ring_indices: tuple[int, ...] = ()
+    max_disagreement_px: float | None = None
+    ring_sharpness_ratios: tuple[float, ...] = ()
+
+
+@dataclass(slots=True)
 class PowderRingDetectionResult:
     """Output of :func:`detect_powder_rings`."""
 
@@ -72,6 +88,7 @@ class PowderRingDetectionResult:
     background_peak_fwhm_bins: float | None = None
     background_half_window_bins_used: int | None = None
     radial_counts: np.ndarray | None = None
+    center_refinement: PowderCenterRefinement | None = None
 
 
 @dataclass(slots=True, frozen=True)
@@ -394,7 +411,10 @@ def _search_center_on_image(
             reciprocal_step_xy=reciprocal_step_xy,
             radial_bin_px=config.radial_bin_px,
         )
-        selected = (coordinate <= max_radius) & (counts > 0)
+        step = np.sqrt(sx * sy)
+        selected = (
+            (coordinate >= config.min_radius_px * step) & (coordinate <= max_radius) & (counts > 0)
+        )
         return _profile_sharpness(profile[selected], config)
 
     best = (cx0, cy0)
@@ -434,8 +454,16 @@ def _search_dp_center(
     stride = max(1, int(np.ceil(max(image.shape) / max_size)))
     if stride > 1:
         sigma = max(0.5, 0.4 * stride)
-        work = ndimage.gaussian_filter(image, sigma=sigma)[::stride, ::stride]
-        work_mask = mask[::stride, ::stride] if mask is not None else None
+        if mask is None:
+            work = ndimage.gaussian_filter(image, sigma=sigma)[::stride, ::stride]
+            work_mask = None
+        else:
+            # Normalized convolution: hidden beam-stop intensities must not leak out.
+            weights = ndimage.gaussian_filter((~mask).astype(float), sigma=sigma)
+            sums = ndimage.gaussian_filter(np.where(mask, 0.0, image), sigma=sigma)
+            work = np.divide(sums, weights, out=np.zeros_like(sums), where=weights > 0)
+            work = work[::stride, ::stride]
+            work_mask = mask[::stride, ::stride] | (weights[::stride, ::stride] < 0.5)
         work_center = (initial_center[0] / stride, initial_center[1] / stride)
         work_steps = (
             tuple(value * stride for value in reciprocal_step_xy)
@@ -463,9 +491,195 @@ def _search_dp_center(
         search_radius=search_radius,
         coarse_step=coarse_step,
         fine_step=fine_step,
-        config=config,
+        config=replace(config, min_radius_px=config.min_radius_px / stride),
     )
     return float(center[0] * stride), float(center[1] * stride)
+
+
+def _refine_dp_center(
+    image: np.ndarray,
+    seed: tuple[float, float],
+    *,
+    mask: np.ndarray | None,
+    reciprocal_step_xy: tuple[float, float] | None,
+    config: PowderRingDetectionConfig,
+) -> tuple[tuple[float, float], PowderCenterRefinement]:
+    """Sharpen up to three fixed annuli equally and require independent center agreement.
+
+    Ring selection and intensity scales are fixed at the seed, never reselected during
+    optimization. Linear radial deposition gives a continuous native-pixel objective.
+    Two agreeing rings are required; a single bright feature cannot refine the center.
+    """
+    audit = PowderCenterRefinement("insufficient_rings", seed)
+    if config.center_refine_rings == 0:
+        audit.status = "disabled"
+        return seed, audit
+    if config.center_refine_rings < 2 or config.center_ring_agreement_px <= 0:
+        raise ValueError("Center refinement requires at least two rings and positive agreement")
+    radius_limit = config.center_refine_radius_px
+    if radius_limit is None:
+        radius_limit = max(
+            3.0, 2 * np.ceil(max(image.shape) / max(64, config.center_search_max_size))
+        )
+    if not np.isfinite(radius_limit) or radius_limit <= 0:
+        raise ValueError("center_refine_radius_px must be positive")
+    coordinate, profile, counts, step = _radial_mean_profile(
+        image,
+        seed,
+        mask=mask,
+        reciprocal_step_xy=reciprocal_step_xy,
+        radial_bin_px=config.radial_bin_px,
+    )
+    valid = counts > 0
+    filled = np.interp(np.arange(len(profile)), np.flatnonzero(valid), profile[valid])
+    smooth = ndimage.gaussian_filter1d(filled, 1)
+    background = ndimage.gaussian_filter1d(smooth, config.background_sigma_bins)
+    residual = smooth - background
+    noise = _robust_sigma(np.diff(residual)) / np.sqrt(2)
+    peaks, props = signal.find_peaks(
+        residual,
+        # A slightly permissive pilot keeps a broad bright ring's tails from hiding
+        # weaker rings. Angular support and independent-center agreement follow.
+        prominence=max(min(config.prominence_sigma, 3.0) * noise, np.finfo(float).eps),
+        distance=max(3, config.min_ring_distance_bins),
+    )
+    if not len(peaks):
+        return seed, audit
+    widths = signal.peak_widths(residual, peaks)[0] * config.radial_bin_px
+    sx, sy = reciprocal_step_xy or (1.0, 1.0)
+    metric = np.array([sx, sy]) / step
+    yy, xx = np.indices(image.shape)
+    radial = np.hypot((xx - seed[0]) * metric[0], (yy - seed[1]) * metric[1])
+    usable = np.isfinite(image) if mask is None else np.isfinite(image) & ~mask
+    edge = min(
+        seed[0] * metric[0],
+        (image.shape[1] - 1 - seed[0]) * metric[0],
+        seed[1] * metric[1],
+        (image.shape[0] - 1 - seed[1]) * metric[1],
+    )
+    ring_scores, radii, windows = [], [], []
+    max_shift = radius_limit * np.linalg.norm(metric)
+    for j in np.argsort(props["prominences"])[::-1]:
+        peak = peaks[j]
+        radius = coordinate[peak] / step
+        half_window = max(4.0, 1.5 * widths[j])
+        if (
+            radius - half_window - max_shift < config.min_radius_px
+            or radius + half_window + max_shift >= edge
+        ):
+            continue
+        if any(abs(radius - r) < half_window + w for r, w in zip(radii, windows)):
+            continue
+        side = int(np.ceil(half_window / config.radial_bin_px))
+        local_baseline = 0.5 * (
+            smooth[max(0, peak - side)] + smooth[min(len(smooth) - 1, peak + side)]
+        )
+        coverage = _angular_coverage(
+            image,
+            seed,
+            coordinate[peak],
+            reciprocal_step_xy=reciprocal_step_xy,
+            effective_step=step,
+            mask=mask,
+            baseline=float(min(background[peak], local_baseline)),
+            prominence=float(props["prominences"][j]),
+            config=replace(
+                config, annulus_half_width_px=max(config.annulus_half_width_px, widths[j] / 2)
+            ),
+        )
+        if coverage < config.min_angular_coverage:
+            continue
+        lo = np.floor(radius - half_window)
+        n_bins = int(np.ceil(2 * half_window)) + 1
+        pixels = usable & (np.abs(radial - radius) <= half_window + max_shift + 3)
+        px, py, intensity = xx[pixels], yy[pixels], image[pixels]
+        # Fixed scale per ring: a brighter ring must not acquire more voting power.
+        scale = max(float(props["prominences"][j]) ** 2, np.finfo(float).eps)
+
+        def score(center, px=px, py=py, intensity=intensity, lo=lo, n_bins=n_bins, scale=scale):
+            r = np.hypot((px - center[0]) * metric[0], (py - center[1]) * metric[1]) - lo
+            lower = np.floor(r).astype(int)
+            fraction = r - lower
+            sums, occupancy = np.zeros(n_bins), np.zeros(n_bins)
+            for bins, weights in ((lower, 1 - fraction), (lower + 1, fraction)):
+                keep = (bins >= 0) & (bins < n_bins)
+                sums += np.bincount(
+                    bins[keep], weights=intensity[keep] * weights[keep], minlength=n_bins
+                )
+                occupancy += np.bincount(bins[keep], weights=weights[keep], minlength=n_bins)
+            if np.any(occupancy < 2):
+                return -np.inf
+            local = sums / occupancy
+            # Remove a local linear baseline rather than a shared global background.
+            baseline = np.linspace(np.mean(local[:2]), np.mean(local[-2:]), n_bins)
+            signal_ = ndimage.gaussian_filter1d(local - baseline, 1)
+            return float(np.mean(np.diff(signal_) ** 2) / scale)
+
+        reference = score(seed)
+        if not np.isfinite(reference) or reference <= 0:
+            continue
+        ring_scores.append(lambda c, score=score, reference=reference: score(c) / reference)
+        radii.append(float(radius))
+        windows.append(half_window)
+        if len(radii) >= config.center_refine_rings:
+            break
+    audit.ring_radii_px = tuple(radii)
+    if len(radii) < 2:
+        return seed, audit
+    bounds = [(value - radius_limit, value + radius_limit) for value in seed]
+
+    def maximize(score, start):
+        result = optimize.minimize(
+            lambda c: -score(c),
+            start,
+            method="Powell",
+            bounds=bounds,
+            options={"xtol": 0.02, "ftol": 1e-5, "maxiter": 35},
+        )
+        if (
+            not result.success
+            or not np.isfinite(result.fun)
+            or np.any(np.abs(result.x - np.asarray(seed)) >= radius_limit - 0.05)
+        ):
+            return None
+        return result.x
+
+    centers = [maximize(score, seed) for score in ring_scores]
+    audit.ring_centers_xy = tuple(tuple(c) if c is not None else (np.nan, np.nan) for c in centers)
+    good = [i for i, c in enumerate(centers) if c is not None]
+    audit.status = "rings_disagree"
+    if len(good) < 2:
+        return seed, audit
+    distances = {
+        (i, j): float(np.linalg.norm(centers[i] - centers[j])) for i in good for j in good if i < j
+    }
+    audit.max_disagreement_px = max(distances.values())
+    pair = min(distances, key=distances.get)
+    if distances[pair] > config.center_ring_agreement_px:
+        return seed, audit
+    agreeing = list(pair)
+    for i in good:
+        if i not in agreeing and all(
+            np.linalg.norm(centers[i] - centers[j]) <= config.center_ring_agreement_px
+            for j in agreeing
+        ):
+            agreeing.append(i)
+
+    # Mean of equally scaled sharpness terms for the agreeing annuli only.
+    def joint(c):
+        return float(np.mean([ring_scores[i](c) for i in agreeing]))
+
+    center = maximize(joint, np.mean([centers[i] for i in agreeing], axis=0))
+    if center is None or any(
+        np.linalg.norm(center - centers[i]) > config.center_ring_agreement_px
+        or ring_scores[i](center) < 0.99
+        for i in agreeing
+    ):
+        return seed, audit
+    audit.status = "accepted" if len(agreeing) == len(radii) else "accepted_subset"
+    audit.agreeing_ring_indices = tuple(sorted(agreeing))
+    audit.ring_sharpness_ratios = tuple(float(score(center)) for score in ring_scores)
+    return (float(center[0]), float(center[1])), audit
 
 
 def _angular_coverage(
@@ -522,8 +736,10 @@ def detect_powder_rings(
     sampling in Å⁻¹/pixel. A mask marks inaccessible pixels (beam stop, detector defects,
     etc.); masked angular sectors simply do not contribute to radial integration.
 
-    In DP mode, if ``center_xy`` is omitted, the diffraction center is estimated by finding
-    the center that makes the azimuthally integrated radial profile maximally sharp.
+    In DP mode, if ``center_xy`` is omitted, a broad radial-sharpness search is followed
+    by native-pixel refinement on up to three strong rings with balanced contributions.
+    At least two independent ring centers must agree; otherwise the broad-search seed
+    is retained. ``center_refinement`` reports the selected rings and agreement status.
     """
 
     config = config or PowderRingDetectionConfig()
@@ -540,6 +756,7 @@ def detect_powder_rings(
             raise ValueError("mask must have the same shape as the analyzed image")
 
     clipped = _winsorize(analysis, effective_mask)
+    refinement = None
     if kind == "TEM":
         center = default_center
     elif center_xy is not None:
@@ -549,6 +766,13 @@ def detect_powder_rings(
         center = _search_dp_center(
             clipped,
             default_center,
+            mask=effective_mask,
+            reciprocal_step_xy=reciprocal_step_xy,
+            config=config,
+        )
+        center, refinement = _refine_dp_center(
+            clipped,
+            center,
             mask=effective_mask,
             reciprocal_step_xy=reciprocal_step_xy,
             config=config,
@@ -666,6 +890,7 @@ def detect_powder_rings(
         if config.background_method == "snip"
         else None,
         radial_counts=counts,
+        center_refinement=refinement,
         background_peak_fwhm_bins=background_fwhm,
     )
 

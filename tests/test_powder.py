@@ -9,6 +9,7 @@ from crystal_resolver.tools import (
     detect_powder_rings,
     index_powder_pattern,
 )
+from crystal_resolver.tools.powder import _refine_dp_center
 
 
 def _powder_image(shape, center, radii, amplitudes=None, sigma=1.0):
@@ -85,6 +86,121 @@ def test_detects_rings_and_recovers_shifted_dp_center_with_mask():
     for expected in (0.14, 0.23, 0.32):
         assert np.min(np.abs(q_values - expected)) < 0.012
     assert all(ring.angular_coverage >= 0.45 for ring in result.rings)
+
+
+def _different_ring_centers(centers, amplitudes, radii=(26, 50, 76)):
+    return 2 + sum(
+        _powder_image((192, 192), center, [radius], [amplitude]) - 2
+        for center, radius, amplitude in zip(centers, radii, amplitudes, strict=True)
+    )
+
+
+def test_center_refinement_balances_three_rings_with_hundredfold_brightness_difference():
+    true = (95.35, 96.2)
+    image = _different_ring_centers([true] * 3, [20, 200, 2000])
+    center, audit = _refine_dp_center(
+        image,
+        (97, 95),
+        mask=None,
+        reciprocal_step_xy=None,
+        config=PowderRingDetectionConfig(),
+    )
+    assert audit.status == "accepted"
+    assert len(audit.agreeing_ring_indices) == 3
+    assert np.linalg.norm(np.asarray(center) - true) < 0.15
+    assert min(audit.ring_sharpness_ratios) >= 0.99
+
+
+def test_center_refinement_does_not_average_inconsistent_ring_centers():
+    seed = (96, 96)
+    image = _different_ring_centers([(92.8, 96), (99.2, 96), (96, 99.2)], [100] * 3)
+    center, audit = _refine_dp_center(
+        image,
+        seed,
+        mask=None,
+        reciprocal_step_xy=None,
+        config=PowderRingDetectionConfig(center_refine_radius_px=6, center_ring_agreement_px=1),
+    )
+    assert center == seed
+    assert audit.status == "rings_disagree"
+    assert not audit.agreeing_ring_indices
+    assert audit.max_disagreement_px > 1
+
+
+def test_two_consistent_rings_can_reject_a_brighter_ring_with_a_different_center():
+    true = (95.35, 96.2)
+    image = _different_ring_centers([true, true, (98.8, 94.4)], [20, 20, 2000])
+    center, audit = _refine_dp_center(
+        image,
+        (96, 96),
+        mask=None,
+        reciprocal_step_xy=None,
+        config=PowderRingDetectionConfig(center_refine_radius_px=5),
+    )
+    assert audit.status == "accepted_subset"
+    assert len(audit.agreeing_ring_indices) == 2
+    assert np.linalg.norm(np.asarray(center) - true) < 0.2
+
+
+def test_one_ring_does_not_claim_independent_center_agreement():
+    seed = (96, 96)
+    image = _powder_image((192, 192), (95.35, 96.2), [50], sigma=1)
+    center, audit = _refine_dp_center(
+        image,
+        seed,
+        mask=None,
+        reciprocal_step_xy=None,
+        config=PowderRingDetectionConfig(),
+    )
+    assert center == seed
+    assert audit.status == "insufficient_rings"
+
+
+def test_native_pixel_refinement_improves_the_downsampled_center():
+    true = np.array([386.17, 379.33])
+    image = _powder_image((768, 768), true, [90, 180, 280], sigma=1)
+    result = detect_powder_rings(image, "DP")
+    audit = result.center_refinement
+    assert audit.status == "accepted"
+    refined_error = np.linalg.norm(np.asarray(result.center_xy) - true)
+    assert refined_error < 0.15
+    assert refined_error < np.linalg.norm(np.asarray(audit.seed_xy) - true) / 2
+
+
+def test_center_search_excludes_the_central_feature_at_minimum_radius():
+    true = np.array([95.5, 95.5])
+    image = _powder_image((192, 192), true, [50, 65, 80], [10] * 3)
+    yy, xx = np.indices(image.shape)
+    image += 500 * np.exp(-((xx - 101.5) ** 2 + (yy - 92.5) ** 2) / (2 * 4**2))
+    result = detect_powder_rings(
+        image,
+        "DP",
+        config=PowderRingDetectionConfig(
+            center_search_radius_px=10,
+            min_radius_px=30,
+            center_refine_rings=0,
+        ),
+    )
+    assert np.linalg.norm(np.asarray(result.center_xy) - true) < 1
+
+
+def test_masked_intensities_cannot_change_the_downsampled_or_refined_center():
+    image = _powder_image((512, 512), (253.2, 258.4), [70, 130, 190])
+    _, xx = np.indices(image.shape)
+    mask = (xx >= 280) & (xx < 300)
+    low, high = image.copy(), image.copy()
+    low[mask], high[mask] = 0, 1e9
+    a = detect_powder_rings(low, "DP", mask=mask)
+    b = detect_powder_rings(high, "DP", mask=mask)
+    np.testing.assert_allclose(a.center_xy, b.center_xy, atol=1e-10)
+    assert a.center_refinement.seed_xy == b.center_refinement.seed_xy
+
+
+def test_provided_center_bypasses_ring_refinement():
+    image = _powder_image((96, 96), (48, 48), [20, 30])
+    result = detect_powder_rings(image, "DP", center_xy=(47.1, 48.2))
+    assert result.center_xy == (47.1, 48.2)
+    assert result.center_refinement is None
 
 
 def test_sparse_spots_are_not_promoted_to_powder_ring():

@@ -24,6 +24,7 @@ class TemperatureFrame:
     ramp_segment: int
     pixel_size_xy: tuple[float, float]
     exposure_seconds: float
+    filename_sequence: int = 0
 
 
 def discover_temperature_series(folder: str | Path) -> list[TemperatureFrame]:
@@ -33,7 +34,10 @@ def discover_temperature_series(folder: str | Path) -> list[TemperatureFrame]:
     required to disambiguate within-minute cooling order. No missing calibration
     or exposure is silently replaced with a guessed value.
     """
-    pattern = re.compile(r"image_(\d{4})_(-?\d+(?:\.\d+)?)\.tiff?", re.IGNORECASE)
+    pattern = re.compile(
+        r"image_(\d{4})_(-?\d+(?:\.\d+)?)(?:_(\d+))?\.tiff?",
+        re.IGNORECASE,
+    )
     frames = []
     for path in Path(folder).iterdir():
         match = pattern.fullmatch(path.name)
@@ -58,7 +62,16 @@ def discover_temperature_series(folder: str | Path) -> list[TemperatureFrame]:
         if not np.isfinite(exposure) or exposure <= 0:
             raise ValueError(f"{path.name}: missing or invalid exposure time")
         frames.append(TemperatureFrame(
-            path, float(match[2]), match[1], acquired, 0, "hold", 0, calibration, exposure,
+            path,
+            float(match[2]),
+            match[1],
+            acquired,
+            0,
+            "hold",
+            0,
+            calibration,
+            exposure,
+            int(match[3] or 0),
         ))
     if not frames:
         raise ValueError("No images matching image_hhmm_temperature.tiff found")
@@ -72,6 +85,10 @@ def discover_temperature_series(folder: str | Path) -> list[TemperatureFrame]:
     segment = 0
     for index, frame in enumerate(frames):
         direction = previous if index == 0 else directions[index - 1]
+        if direction == 0:
+            direction = previous
+        if frame.filename_sequence > 0:
+            direction = -1
         if direction and previous and direction != previous:
             segment += 1
         if direction:

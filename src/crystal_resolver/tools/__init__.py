@@ -5,6 +5,7 @@ used on their own and composed by downstream applications when useful.
 """
 
 from .powder import (
+    PowderCenterRefinement,
     PowderIndexingConfig,
     PowderIndexingResult,
     PowderPhaseHypothesis,
@@ -31,6 +32,7 @@ from .zone_axis import (
 __all__ = [
     "IndexedPeakMatch",
     "PeakDetectionResult",
+    "PowderCenterRefinement",
     "PowderIndexingConfig",
     "PowderIndexingResult",
     "PowderPhaseHypothesis",
