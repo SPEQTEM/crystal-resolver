@@ -78,7 +78,7 @@ Design invariants:
 - Input is a calibrated `PeakDetectionResult` plus one or more candidate `StructureFamily` objects or raw `pymatgen.Structure` objects.
 - Use only reciprocal-space geometry for the first implementation; do not interpret diffraction/FFT intensity as structure-factor evidence.
 - Collapse detected Friedel pairs into independent reciprocal-vector groups before indexing so `+g/-g` do not count as two independent constraints.
-- Use two non-collinear observed reciprocal vectors only to **generate hypotheses**. 
+- Use two non-collinear observed reciprocal vectors only to **generate hypotheses**.
 - For each candidate phase, enumerate bounded `(hkl)` reflections using `pymatgen` crystallographic reciprocal-lattice geometry.
 - Candidate `(hkl1, hkl2)` pairs are screened by reciprocal-vector magnitudes and included angle.
 - Derive `[uvw]` from the common-zone constraint and use the seed pair to map the entire zero-order reciprocal lattice into detector coordinates.
@@ -219,18 +219,3 @@ Validation / refinement:
 - [ ] Integrate with AgenTEM only after the standalone resolver and crystallography tools are validated.
 - [ ] In AgenTEM, treat retrieved structures as **external scientific context**, not experimental evidence.
 - [ ] Keep unrestricted literature/web search out of this resolver unless a separate, explicit future requirement justifies it.
-
-## Temperature series analysis (added)
-
-- [x] Extract radial profiles from 2D diffraction images with temperature series
-- [x] Implement SNIP background subtraction for radial profiles
-- [x] Generate heatmaps from radial profiles vs temperature
-- [x] Implement integrated line profile extraction with windowed sums
-- [x] Implement multi-Voigt + quadratic background peak fitting
-- [x] Create vanishing peak plots (normalized intensity vs temperature)
-- [x] Add phase transition fitting with I(T) = e^(-a*T) * 0.5 * [1 - erf((T - Tc)/(sqrt(2)*sigma))]
-- [x] Add baseline parameter to phase transition model: I(T) = baseline + (scale - baseline) * e^(-a*T) * 0.5 * [1 - erf((T - Tc)/(sqrt(2)*sigma))]
-- [ ] Document phase transition analysis methodology
-- [ ] Validate phase transition fits against known literature values for NbO2
-- [ ] Add uncertainty quantification beyond statistical errors (e.g., systematic errors from fitting)
-- [ ] Create comparison plots across all series (thin, thick, post-annealing)
