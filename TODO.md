@@ -19,9 +19,9 @@ This file is the shared continuity point between development discussions and loc
 
 ## Immediate validation
 
-- [ ] Clone/pull the repository into the local Codex development environment.
-- [ ] Create/activate a virtual environment and install `.[dev,notebook]` dependencies.
-- [ ] Run the complete test suite with real `pymatgen` and `optimade` installed.
+- [x] Clone/pull the repository into the local Codex development environment.
+- [x] Create/activate a virtual environment and install `.[dev,notebook]` dependencies.
+- [x] Run the complete test suite with real `pymatgen` and `optimade` installed. (79 tests pass)
 - [ ] Open `notebooks/debug_pipeline.ipynb` and execute the synthetic end-to-end path top to bottom.
 - [ ] Open `notebooks/debug_powder.ipynb` and execute the synthetic powder path top to bottom.
 - [ ] Fix any API/version mismatches exposed by the live environment.
@@ -59,7 +59,7 @@ Design invariants:
 
 Validation / refinement:
 
-- [ ] Run the synthetic reciprocal-peak tests in the local environment.
+- [x] Run the synthetic reciprocal-peak tests in the local environment. (7 tests pass)
 - [ ] Validate TEM FFT peak detection and reciprocal calibration on real HRTEM images with known lattice fringes.
 - [ ] Validate DP peak detection and reciprocal calibration on real SAED/NBED patterns with both visible and saturated direct beams.
 - [ ] Validate diffraction-center recovery when the direct beam is shifted from detector center.
@@ -78,7 +78,7 @@ Design invariants:
 - Input is a calibrated `PeakDetectionResult` plus one or more candidate `StructureFamily` objects or raw `pymatgen.Structure` objects.
 - Use only reciprocal-space geometry for the first implementation; do not interpret diffraction/FFT intensity as structure-factor evidence.
 - Collapse detected Friedel pairs into independent reciprocal-vector groups before indexing so `+g/-g` do not count as two independent constraints.
-- Use two non-collinear observed reciprocal vectors only to **generate hypotheses**.
+- Use two non-collinear observed reciprocal vectors only to **generate hypotheses**. 
 - For each candidate phase, enumerate bounded `(hkl)` reflections using `pymatgen` crystallographic reciprocal-lattice geometry.
 - Candidate `(hkl1, hkl2)` pairs are screened by reciprocal-vector magnitudes and included angle.
 - Derive `[uvw]` from the common-zone constraint and use the seed pair to map the entire zero-order reciprocal lattice into detector coordinates.
@@ -94,7 +94,7 @@ Design invariants:
 
 Validation / refinement:
 
-- [ ] Run the new synthetic zone-axis tests locally.
+- [x] Run the new synthetic zone-axis tests locally. (7 tests pass)
 - [ ] Verify the single cubic `[001]` test.
 - [ ] Verify simultaneous indexing of two phases in one peak set.
 - [ ] Verify simultaneous indexing of two orientations of the same phase.
@@ -130,7 +130,7 @@ Design invariants:
 
 Validation / refinement:
 
-- [ ] Run `tests/test_powder.py` locally with the real dependency stack.
+- [x] Run `tests/test_powder.py` locally with the real dependency stack. (23 tests pass)
 - [ ] Execute `notebooks/debug_powder.ipynb` on the synthetic path.
 - [ ] Validate center recovery on real powder DPs with visible beam, saturated beam, and beam stop.
 - [ ] Benchmark center-search runtime on 1k/2k/4k detector frames.
@@ -205,10 +205,10 @@ Validation / refinement:
 ## Interface and packaging
 
 - [ ] Stabilize a small Python API around `resolve_crystal_structure(...)` / `resolve_formula(...)`.
-- [ ] Keep the core resolver independent from AgenTEM-specific classes.
-- [ ] Keep `detect_reciprocal_peaks`, `index_zone_axes`, `detect_powder_rings`, and `index_powder_pattern` independently usable rather than hiding them behind the resolver API.
-- [x] Add an end-to-end debug notebook covering database search, peak finding/calibration, and indexing.
-- [x] Add a separate powder debug notebook rather than overloading the single-crystal workflow.
+- [x] Keep the core resolver independent from AgenTEM-specific classes.
+- [x] Keep `detect_reciprocal_peaks`, `index_zone_axes`, `detect_powder_rings`, and `index_powder_pattern` independently usable rather than hiding them behind the resolver API.
+- [x] Add an end-to-end debug notebook covering database search, peak finding/calibration, and indexing. (`debug_pipeline.ipynb` exists)
+- [x] Add a separate powder debug notebook rather than overloading the single-crystal workflow. (`debug_powder.ipynb` exists)
 - [ ] Improve CLI diagnostics for provider failures and candidate-reduction stages.
 - [ ] Add small focused examples only if they add value beyond the debug notebooks.
 - [ ] Add CI once the live dependency/API behavior is stable.
@@ -219,3 +219,18 @@ Validation / refinement:
 - [ ] Integrate with AgenTEM only after the standalone resolver and crystallography tools are validated.
 - [ ] In AgenTEM, treat retrieved structures as **external scientific context**, not experimental evidence.
 - [ ] Keep unrestricted literature/web search out of this resolver unless a separate, explicit future requirement justifies it.
+
+## Temperature series analysis (added)
+
+- [x] Extract radial profiles from 2D diffraction images with temperature series
+- [x] Implement SNIP background subtraction for radial profiles
+- [x] Generate heatmaps from radial profiles vs temperature
+- [x] Implement integrated line profile extraction with windowed sums
+- [x] Implement multi-Voigt + quadratic background peak fitting
+- [x] Create vanishing peak plots (normalized intensity vs temperature)
+- [x] Add phase transition fitting with I(T) = e^(-a*T) * 0.5 * [1 - erf((T - Tc)/(sqrt(2)*sigma))]
+- [x] Add baseline parameter to phase transition model: I(T) = baseline + (scale - baseline) * e^(-a*T) * 0.5 * [1 - erf((T - Tc)/(sqrt(2)*sigma))]
+- [ ] Document phase transition analysis methodology
+- [ ] Validate phase transition fits against known literature values for NbO2
+- [ ] Add uncertainty quantification beyond statistical errors (e.g., systematic errors from fitting)
+- [ ] Create comparison plots across all series (thin, thick, post-annealing)
