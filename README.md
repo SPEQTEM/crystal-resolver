@@ -255,6 +255,10 @@ jupyter lab notebooks/debug_pipeline.ipynb
 jupyter lab notebooks/debug_powder.ipynb
 ```
 
+Reproducible environment for autonomous agents: `uv.lock` pins the exact resolved versions (with hashes) of every dependency and extra — use `uv sync` (or `uv pip install -r` from the lock) instead of resolving the version ranges in `pyproject.toml` on each fresh install. Regenerate it with `uv lock` whenever `pyproject.toml` changes.
+
+The package ships a PEP 561 `py.typed` marker, so type checkers and agent tooling consume the inline annotations. `load_2d_image`/`LoadedImage` are re-exported from the top level (`from crystal_resolver import load_2d_image`); the image readers themselves stay in the optional `notebook` extra and are imported lazily.
+
 ## Debug notebooks
 
 `notebooks/debug_pipeline.ipynb` exposes the discrete-spot/single-crystal chain:
@@ -271,7 +275,7 @@ formula → structural families → powder TEM/DP → radial profile/rings → p
 
 Both notebooks can generate synthetic input from a resolved structural family before real microscope data are introduced. They also load EMD images through RosettaSciIO, included in the `notebook` extra, and can use the stored image calibration. Multiple signals or frames require an explicit selection.
 
-`load_2d_image` also reads enriched Thermo Fisher TIFFs using the open XML header and `tifffile` (included in the `notebook` extra). It preserves the acquisition time and exposure and converts reciprocal-metre pixel sizes to Å⁻¹/pixel. Plain TIFFs are not assigned a guessed microscopy calibration.
+`load_2d_image` (top-level export) also reads enriched Thermo Fisher TIFFs using the open XML header and `tifffile` (included in the `notebook` extra). It preserves the acquisition time and exposure and converts reciprocal-metre pixel sizes to Å⁻¹/pixel. Plain TIFFs are not assigned a guessed microscopy calibration.
 
 `notebooks/index_niobium_oxide_emd.ipynb` loads the Ceta niobium oxide diffraction image, displays its calibration and beam-stop mask, detects powder rings, and searches COD and Materials Project for binary Nb–O structures without assuming a formula. It compares intensity-aware phase matches, exposes competing candidates and predicted-line density, and saves reports under `results/niobium_oxide_emd/`. Database responses are cached under `.cache/niobium_oxide_emd/`; set `REFRESH_DATABASE=True` to fetch them again. Ring-position matches are tentative and do not establish a unique phase.
 

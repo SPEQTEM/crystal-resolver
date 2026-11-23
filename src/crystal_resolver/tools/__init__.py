@@ -23,6 +23,7 @@ from .powder import (
     radial_profile,
     refine_center,
 )
+from .powder_mixture import PowderMixtureFit, fit_powder_mixture, xrd_mass_profile
 from .profile_fitting import (
     LocalPeakFit,
     MultiVoigtFit,
@@ -56,6 +57,7 @@ __all__ = [
     "PowderCenterRefinement",
     "PowderIndexingConfig",
     "PowderIndexingResult",
+    "PowderMixtureFit",
     "PowderPhaseHypothesis",
     "PowderRing",
     "PowderRingDetectionConfig",
@@ -75,6 +77,7 @@ __all__ = [
     "find_peak_seeds",
     "fit_local_peak",
     "fit_multi_voigt",
+    "fit_powder_mixture",
     "index_powder_pattern",
     "index_zone_axes",
     "mask_to_polygon",
@@ -82,4 +85,5 @@ __all__ = [
     "predict_reflections",
     "radial_profile",
     "refine_center",
+    "xrd_mass_profile",
 ]

@@ -217,11 +217,11 @@ Validation / refinement:
 - [x] Promote to the public `tools` API: `predict_reflections`/`PredictedReflection`, `radial_profile`/`RadialProfile`, and standalone `refine_center`/`CenterRefinementResult` (ring-agreement subpixel refinement won the synthetic benchmark over the Nelder-Mead sharpness polish; the latter stays private).
 - [x] Add `tools/profile_fitting`: `fit_local_peak`, `fit_multi_voigt` (+`find_peak_seeds`, `aicc_without_peak`, `voigt_fwhm`).
 - [x] Add element-based OPTIMADE search: `elements_filter`, `OptimadeSearch.search_elements`, `CrystalStructureResolver.resolve_elements`.
-- [ ] Export `powder_mixture` (`fit_powder_mixture`, `xrd_mass_profile`, `PowderMixtureFit`) in `tools/__init__.py`.
+- [x] Export `powder_mixture` (`fit_powder_mixture`, `xrd_mass_profile`, `PowderMixtureFit`) in `tools/__init__.py`.
 - [x] Decided: do NOT promote series-level window integration into the package. The pipeline's `integrate_window` operated on a normalized ROI heatmap across a temperature series — a compound, series-level operation. Package stays single-image/single-profile; agents are told (README) to loop frames themselves: `load_2d_image` → `refine_center`/`radial_profile` → per-frame normalize → windowed integration around centers fitted with `fit_local_peak`/`fit_multi_voigt`.
-- [ ] Export `load_2d_image` / `LoadedImage` from the public package API instead of requiring discovery of the `crystal_resolver.image_io` submodule (keep the `notebook` extra requirement explicit).
-- [ ] Ship a `py.typed` marker so type checkers and agent tooling consume the package annotations.
-- [ ] Add a lock file (e.g. `uv.lock` or pinned requirements) so autonomous agent runs are reproducible despite the version ranges in `pyproject.toml`.
+- [x] Export `load_2d_image` / `LoadedImage` from the top-level package API (`from crystal_resolver import load_2d_image`); image readers stay lazy in the `notebook` extra.
+- [x] Ship a `py.typed` marker (PEP 561); verified present in the built wheel (`hatchling build -t wheel` → `crystal_resolver/py.typed`).
+- [x] Add `uv.lock` (198 packages resolved, pinned with hashes) for reproducible agent installs; regenerate with `uv lock` after changing `pyproject.toml` ranges.
 
 ## Later integration
 
