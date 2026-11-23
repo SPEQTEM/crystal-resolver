@@ -11,7 +11,7 @@ The project started as a provenance-preserving crystal-structure resolver and no
 5. **Powder phase indexing** — match calibrated ring positions against one or more candidate structural families, including multi-phase mixtures.
 6. **1-D profile fitting** — Gaussian/Voigt line fits with polynomial background on extracted radial profiles (`crystal_resolver.tools.profile_fitting`).
 
-Shared helpers support these workflows: `refine_center` (subpixel diffraction-center refinement), `radial_profile` (radial integration of one image), `predict_reflections` (allowed reflections of a structure), and element-based structure search (`elements_filter`, `OptimadeSearch.search_elements`, `CrystalStructureResolver.resolve_elements`).
+Shared helpers support these workflows: `refine_center` (subpixel diffraction-center refinement), `radial_profile` (radial integration of one image), `predict_reflections` (allowed reflections of a structure), `polygon_mask` / `mask_to_polygon` (rasterize a known stop geometry to a boolean mask, or estimate polygon vertices of a mask's outer contour via marching squares + Douglas–Peucker, preserving concave outlines), `estimate_beam_stop_mask` (threshold-based beam-stop shadow estimate from one frame), and element-based structure search (`elements_filter`, `OptimadeSearch.search_elements`, `CrystalStructureResolver.resolve_elements`).
 
 The tools can be used independently. They are not intended to become a monolithic diffraction-analysis suite.
 
@@ -185,6 +185,10 @@ phase fractions.
 ## Element-based phase and transition workflow
 
 The folders `py_files/`, `scripts/`, `nbk_ignored/`, `results/` and `dist/` are local-only (gitignored): they hold the experiment-specific pipelines and notebooks and are not part of the installed package. In particular, the temperature-series helpers (`discover_temperature_series`, transition fitting) live in `scripts/temperature_series.py` locally and are not shipped; `fit_local_peak` is the package-side generic line fit in `crystal_resolver.tools.profile_fitting`.
+
+**Pattern for analyzing a folder/series (e.g. a temperature ramp) with an agent or script:** the package intentionally works on one image at a time. Loop over the files yourself — `load_2d_image(path)` → `refine_center(img)` → `radial_profile(img, center)` → per-frame normalize the profile → integrate windows around centers fitted with `fit_local_peak`/`fit_multi_voigt` (a plain windowed `np.trapezoid` is enough) → collect per-frame values. Series-level decisions (ROI choice, normalization policy, transition fitting) stay with the caller; only the single-image steps are package functions. A complete worked example of this pattern is the temperature-series pipeline documented in `py_files/ANALYSIS_PIPELINE.md` (shared with the repository before publication).
+
+**Static detector geometry (e.g. beam stop) in a series:** estimate it once and reuse it. From the first frame, `stop_mask = estimate_beam_stop_mask(img, center_xy, dilation_px=2)` (or build it from a known vertex list), then `vertices = mask_to_polygon(stop_mask)` and `beam_stop_mask = polygon_mask(vertices, image.shape, margin_px=...)` **once**; pass the same boolean array as `mask=` to `refine_center`/`radial_profile`/`detect_powder_rings` for every frame. On a 2048×2048 frame the one-time cost is ~0.5 s (`estimate_beam_stop_mask` + `mask_to_polygon` + `polygon_mask` with a 15 px margin, scanline fill), while reusing a stored mask is free — do not re-estimate the polygon per frame.
 
 Two standalone scripts in [`py_files/`](py_files/) implement a reviewable, non-agent workflow:
 

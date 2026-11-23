@@ -4,6 +4,7 @@ These tools intentionally do not depend on one monolithic analysis workflow. The
 used on their own and composed by downstream applications when useful.
 """
 
+from .masks import estimate_beam_stop_mask, mask_to_polygon, polygon_mask
 from .powder import (
     CenterRefinementResult,
     PowderCenterRefinement,
@@ -70,11 +71,14 @@ __all__ = [
     "aicc_without_peak",
     "detect_powder_rings",
     "detect_reciprocal_peaks",
+    "estimate_beam_stop_mask",
     "find_peak_seeds",
     "fit_local_peak",
     "fit_multi_voigt",
     "index_powder_pattern",
     "index_zone_axes",
+    "mask_to_polygon",
+    "polygon_mask",
     "predict_reflections",
     "radial_profile",
     "refine_center",

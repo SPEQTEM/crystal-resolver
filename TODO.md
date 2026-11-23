@@ -63,6 +63,7 @@ Validation / refinement:
 - [ ] Validate TEM FFT peak detection and reciprocal calibration on real HRTEM images with known lattice fringes.
 - [ ] Validate DP peak detection and reciprocal calibration on real SAED/NBED patterns with both visible and saturated direct beams.
 - [ ] Validate diffraction-center recovery when the direct beam is shifted from detector center.
+- [x] Add `tools/masks`: `polygon_mask` (scanline rasterizer with `margin_px` dilation; ~40 ms for a 166-vertex polygon on 2048×2048 incl. 15 px margin), `mask_to_polygon` (marching-squares outer contour + Douglas–Peucker `tolerance_px`; concave outlines preserved, unlike a convex hull), and `estimate_beam_stop_mask` (threshold-based stop-shadow estimate: dark `< dark_threshold` (default 0.5×median), size-filtered connected component at/near `center_xy`, hole fill, optional dilation). Validated on `series1_thick/image_1444_455.0.tiff`: estimated beam-stop contour reaches IoU 0.90 (pad 15) / 0.85 (pad 10) against the hardcoded 13-vertex mask (+15 px margin); figure in `results/niobium_temperature_series1_thick/beam_stopper_mask/`. One-time cost ~0.5 s per 2048×2048 frame; reuse the stored mask across a series.
 - [ ] Validate explicit beam-stop masks on real geometries.
 - [ ] Stress-test automatic beam-stop inference; prefer false negatives over falsely masking observable reciprocal space.
 - [ ] Check the effect of strong diffuse scattering, Kikuchi features, detector hot pixels and saturated spots.
@@ -217,6 +218,7 @@ Validation / refinement:
 - [x] Add `tools/profile_fitting`: `fit_local_peak`, `fit_multi_voigt` (+`find_peak_seeds`, `aicc_without_peak`, `voigt_fwhm`).
 - [x] Add element-based OPTIMADE search: `elements_filter`, `OptimadeSearch.search_elements`, `CrystalStructureResolver.resolve_elements`.
 - [ ] Export `powder_mixture` (`fit_powder_mixture`, `xrd_mass_profile`, `PowderMixtureFit`) in `tools/__init__.py`.
+- [x] Decided: do NOT promote series-level window integration into the package. The pipeline's `integrate_window` operated on a normalized ROI heatmap across a temperature series — a compound, series-level operation. Package stays single-image/single-profile; agents are told (README) to loop frames themselves: `load_2d_image` → `refine_center`/`radial_profile` → per-frame normalize → windowed integration around centers fitted with `fit_local_peak`/`fit_multi_voigt`.
 - [ ] Export `load_2d_image` / `LoadedImage` from the public package API instead of requiring discovery of the `crystal_resolver.image_io` submodule (keep the `notebook` extra requirement explicit).
 - [ ] Ship a `py.typed` marker so type checkers and agent tooling consume the package annotations.
 - [ ] Add a lock file (e.g. `uv.lock` or pinned requirements) so autonomous agent runs are reproducible despite the version ranges in `pyproject.toml`.
