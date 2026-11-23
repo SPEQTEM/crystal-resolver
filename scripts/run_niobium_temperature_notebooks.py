@@ -51,7 +51,7 @@ def run(names: list[str] | None = None) -> None:
             if name == "series1_thick"
             else f"track_niobium_oxide_temperature_{name}.ipynb"
         )
-        path = ROOT / "notebooks" / filename
+        path = ROOT / "nbk_ignored" / filename
         notebook = nbformat.read(path, as_version=4)
         started = perf_counter()
         record = {

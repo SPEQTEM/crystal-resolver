@@ -16,6 +16,7 @@ from .powder import (
     detect_powder_rings,
     index_powder_pattern,
 )
+from .profile_fitting import LocalPeakFit, fit_local_peak
 from .reciprocal_peaks import (
     PeakDetectionResult,
     ReciprocalPeak,
@@ -31,6 +32,7 @@ from .zone_axis import (
 
 __all__ = [
     "IndexedPeakMatch",
+    "LocalPeakFit",
     "PeakDetectionResult",
     "PowderCenterRefinement",
     "PowderIndexingConfig",
@@ -46,6 +48,7 @@ __all__ = [
     "ZoneAxisIndexingResult",
     "detect_powder_rings",
     "detect_reciprocal_peaks",
+    "fit_local_peak",
     "index_powder_pattern",
     "index_zone_axes",
 ]

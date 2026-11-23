@@ -212,10 +212,16 @@ Validation / refinement:
 - [ ] Improve CLI diagnostics for provider failures and candidate-reduction stages.
 - [ ] Add small focused examples only if they add value beyond the debug notebooks.
 - [ ] Add CI once the live dependency/API behavior is stable.
+- [ ] Export `load_2d_image` / `LoadedImage` from the public package API instead of requiring discovery of the `crystal_resolver.image_io` submodule (keep the `notebook` extra requirement explicit).
+- [ ] Ship a `py.typed` marker so type checkers and agent tooling consume the package annotations.
+- [ ] Add a lock file (e.g. `uv.lock` or pinned requirements) so autonomous agent runs are reproducible despite the version ranges in `pyproject.toml`.
 
 ## Later integration
 
 - [ ] Define the compact semantic projection suitable for an LLM/Objective agent.
+- [ ] Add JSON projections (`to_dict()` / `to_json()`) on the tool result dataclasses (`PeakDetectionResult`, `PowderRingDetectionResult`, `ZoneAxisIndexingResult`, `PowderIndexingResult`), omitting raw arrays such as `beam_stop_mask`.
+- [ ] Decide the agent-facing tool manifest: JSON Schema of the public entry points and/or a thin MCP wrapper, built on top of the semantic projection.
+- [ ] Decide explicitly whether a thin high-level `analyze_pattern()` orchestrator (load → detect → index → resolve) is wanted, given the no-monolithic-suite invariant; if yes, keep it a pure composition of the independent tools.
 - [ ] Integrate with AgenTEM only after the standalone resolver and crystallography tools are validated.
 - [ ] In AgenTEM, treat retrieved structures as **external scientific context**, not experimental evidence.
 - [ ] Keep unrestricted literature/web search out of this resolver unless a separate, explicit future requirement justifies it.
