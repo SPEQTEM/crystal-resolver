@@ -9,6 +9,9 @@ The project started as a provenance-preserving crystal-structure resolver and no
 3. **Phase / zone-axis indexing** — compare calibrated reciprocal vectors against one or more candidate structural families and return one or more geometric phase/orientation hypotheses.
 4. **Powder-ring detection** — center and radially integrate fine-powder diffraction/FFT images where individual reciprocal-space spots are not resolved.
 5. **Powder phase indexing** — match calibrated ring positions against one or more candidate structural families, including multi-phase mixtures.
+6. **1-D profile fitting** — Gaussian/Voigt line fits with polynomial background on extracted radial profiles (`crystal_resolver.tools.profile_fitting`).
+
+Shared helpers support these workflows: `refine_center` (subpixel diffraction-center refinement), `radial_profile` (radial integration of one image), `predict_reflections` (allowed reflections of a structure), and element-based structure search (`elements_filter`, `OptimadeSearch.search_elements`, `CrystalStructureResolver.resolve_elements`).
 
 The tools can be used independently. They are not intended to become a monolithic diffraction-analysis suite.
 
@@ -46,6 +49,15 @@ result = resolver.resolve_formula("Na4Fe3(PO4)2(P2O7)")
 print(len(result.raw_records))
 print(len(result.canonical_candidates))
 print(len(result.families))
+```
+
+Element-based search (structures containing exactly the given elements, without assuming a formula):
+
+```python
+from crystal_resolver import CrystalStructureResolver, elements_filter
+
+result = CrystalStructureResolver().resolve_elements(("Nb", "O"))
+print(elements_filter(["Nb", "O"]))  # elements HAS ALL "Nb", "O" AND nelements = 2
 ```
 
 ## Reciprocal-space peak detection
@@ -104,6 +116,20 @@ for ring in rings.rings:
     print(ring.q, ring.d_angstrom, ring.angular_coverage)
 ```
 
+If you need the center or the raw radial profile without full ring detection, use the standalone helpers:
+
+```python
+from crystal_resolver.tools import radial_profile, refine_center
+
+center = refine_center(image, image_kind="DP", pixel_size=0.005, mask=beam_stop_mask)
+profile = radial_profile(
+    image, center.center_xy, image_kind="DP", pixel_size=0.005, mask=beam_stop_mask
+)
+# profile.coordinate_px / profile.coordinate_q (Å⁻¹ when calibrated), profile.profile, profile.counts
+```
+
+`refine_center` runs the bounded coarse search plus the native-pixel ring-agreement subpixel refinement (audit in `center.refinement`); `radial_profile` never searches for the center. `predict_reflections(structure, q_max)` lists the allowed powder reflections `(q, hkls, intensity)` of a pymatgen structure.
+
 The powder detector does not call the spot detector. In DP mode it first searches a downsampled image for a sharp radial profile, then refines the center at native pixel resolution using up to three strong, separated rings. Ring selection excludes `min_radius_px`, requires angular support, and stays fixed during refinement. Each ring contributes sharpness relative to its value at the initial estimate, so one bright ring does not dominate. Independent ring centers must agree within `center_ring_agreement_px` (default 2 original pixels); a consistent pair can reject a third outlier. The final center must preserve each accepted ring’s sharpness within a 1% numerical tolerance. With fewer than two agreeing rings, the initial estimate is retained. A supplied mask marks inaccessible pixels such as the beam stop, and normalized convolution prevents masked values leaking into the downsampled image.
 
 `result.center_refinement` reports the initial estimate, selected ring radii, independently fitted centers, agreement indices, per-ring sharpness ratios, and status (`accepted`, `accepted_subset`, `insufficient_rings`, `rings_disagree`, or `disabled`). The refinement is configured through `center_refine_rings` (default 3; 0 disables it) and `center_refine_radius_px` (optional local search extent). Manual `center_xy=(x, y)` bypasses automatic centering; TEM inputs retain the exact FFT origin. Synthetic validation does not establish accuracy on a particular experimental pattern.
@@ -134,7 +160,31 @@ For a background scale tied to measured peak widths, `PowderRingDetectionConfig(
 
 Center estimation retains its existing smoothing and search settings. Noise estimation retains the local high-pass scale so the broad residual baseline does not suppress weak peaks.
 
+## Profile fitting
+
+For line-shape work on an extracted 1-D radial profile (q or d axis):
+
+```python
+from crystal_resolver.tools import find_peak_seeds, fit_multi_voigt, fit_local_peak
+
+seeds = find_peak_seeds(profile.coordinate_q, profile.profile)
+fit = fit_multi_voigt(profile.coordinate_q, profile.profile, seeds, background_order=2)
+for peak in fit.peaks:
+    print(peak.center_q, peak.height, peak.fwhm_q, peak.area)
+
+single = fit_local_peak(profile.coordinate_q, profile.profile, target_q=0.31, half_window_q=0.012)
+```
+
+`fit_multi_voigt` fits multiple Voigt peaks plus a polynomial background with bounded
+parameters and returns a `MultiVoigtFit` (per-peak `VoigtPeak`, background, residual,
+RSS, AICc); `aicc_without_peak(q, y, fit, i)` refits without one peak for model
+selection. `fit_local_peak` fits one Gaussian plus a local linear baseline around a
+target and flags bound-limited results. Areas are normalized line measurements, not
+phase fractions.
+
 ## Element-based phase and transition workflow
+
+The folders `py_files/`, `scripts/`, `nbk_ignored/`, `results/` and `dist/` are local-only (gitignored): they hold the experiment-specific pipelines and notebooks and are not part of the installed package. In particular, the temperature-series helpers (`discover_temperature_series`, transition fitting) live in `scripts/temperature_series.py` locally and are not shipped; `fit_local_peak` is the package-side generic line fit in `crystal_resolver.tools.profile_fitting`.
 
 Two standalone scripts in [`py_files/`](py_files/) implement a reviewable, non-agent workflow:
 

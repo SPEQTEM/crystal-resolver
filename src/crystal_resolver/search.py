@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -49,6 +51,15 @@ def optimade_formula(formula: str) -> str:
 def exact_formula_filter(formula: str) -> tuple[str, str]:
     normalized = optimade_formula(formula)
     return normalized, f'chemical_formula_reduced = "{normalized}"'
+
+
+def elements_filter(elements: Sequence[str]) -> str:
+    """OPTIMADE filter matching structures containing exactly the given elements."""
+    cleaned = tuple(dict.fromkeys(str(element).strip() for element in elements))
+    if not cleaned or any(not element for element in cleaned):
+        raise ValueError("elements must be a nonempty sequence of nonempty symbols")
+    quoted = ", ".join(json.dumps(element) for element in cleaned)
+    return f"elements HAS ALL {quoted} AND nelements = {len(cleaned)}"
 
 
 def _provider_name(base_url: str) -> str:
@@ -106,9 +117,7 @@ class OptimadeSearch:
             )
         return OptimadeClient(**kwargs)
 
-    def search_formula(self, formula: str) -> tuple[str, list[CandidateRecord]]:
-        normalized, filter_string = exact_formula_filter(formula)
-
+    def _search_filter(self, filter_string: str, cod_filter_string: str) -> list[CandidateRecord]:
         records: list[CandidateRecord] = []
         if self.include_providers is None or any(
             provider != "cod" for provider in self.include_providers
@@ -126,22 +135,36 @@ class OptimadeSearch:
             and "cod" not in (self.exclude_providers or ())
         )
         if not include_cod:
-            return normalized, records
+            return records
 
         # COD is intentionally enriched in a second request. Provider-specific fields are
         # not portable response fields and should not be sent to unrelated databases.
-        cod_filter = f'chemical_formula_hill = "{normalized}"'
         cod_client = self._client(base_urls=[COD_BASE_URL])
         cod_result = cod_client.get(
-            filter=cod_filter,
+            filter=cod_filter_string,
             endpoint="structures",
             response_fields=[*COMMON_STRUCTURE_FIELDS, *COD_FIELDS],
         )
-        enriched_cod = _records_from_client_result(cod_result, cod_filter)
+        enriched_cod = _records_from_client_result(cod_result, cod_filter_string)
 
         # Replace the federated COD projection with the richer COD projection.
         non_cod = [record for record in records if record.provider != "cod"]
-        return normalized, [*enriched_cod, *non_cod]
+        return [*enriched_cod, *non_cod]
+
+    def search_formula(self, formula: str) -> tuple[str, list[CandidateRecord]]:
+        normalized, filter_string = exact_formula_filter(formula)
+        cod_filter = f'chemical_formula_hill = "{normalized}"'
+        return normalized, self._search_filter(filter_string, cod_filter)
+
+    def search_elements(self, elements: Sequence[str]) -> tuple[str, list[CandidateRecord]]:
+        """Search providers for structures containing exactly ``elements``.
+
+        Returns the OPTIMADE filter string and the matching records. The same filter is
+        valid on COD, so COD records are enriched with COD fields like in
+        :meth:`search_formula`.
+        """
+        filter_string = elements_filter(elements)
+        return filter_string, self._search_filter(filter_string, filter_string)
 
     def fetch_cod_by_id(self, structure_id: str) -> CandidateRecord | None:
         filter_string = f'id = "{structure_id}"'

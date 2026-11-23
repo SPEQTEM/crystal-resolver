@@ -21,7 +21,7 @@ This file is the shared continuity point between development discussions and loc
 
 - [x] Clone/pull the repository into the local Codex development environment.
 - [x] Create/activate a virtual environment and install `.[dev,notebook]` dependencies.
-- [x] Run the complete test suite with real `pymatgen` and `optimade` installed. (79 tests pass)
+- [x] Run the complete test suite with real `pymatgen` and `optimade` installed. (89 tests pass; plus 11 local-only tests under `scripts/`)
 - [ ] Open `notebooks/debug_pipeline.ipynb` and execute the synthetic end-to-end path top to bottom.
 - [ ] Open `notebooks/debug_powder.ipynb` and execute the synthetic powder path top to bottom.
 - [ ] Fix any API/version mismatches exposed by the live environment.
@@ -212,6 +212,11 @@ Validation / refinement:
 - [ ] Improve CLI diagnostics for provider failures and candidate-reduction stages.
 - [ ] Add small focused examples only if they add value beyond the debug notebooks.
 - [ ] Add CI once the live dependency/API behavior is stable.
+- [x] Move `temperature_series.py` out of the package to `scripts/` (local-only); re-home the generic `fit_local_peak` in `tools/profile_fitting.py`.
+- [x] Promote to the public `tools` API: `predict_reflections`/`PredictedReflection`, `radial_profile`/`RadialProfile`, and standalone `refine_center`/`CenterRefinementResult` (ring-agreement subpixel refinement won the synthetic benchmark over the Nelder-Mead sharpness polish; the latter stays private).
+- [x] Add `tools/profile_fitting`: `fit_local_peak`, `fit_multi_voigt` (+`find_peak_seeds`, `aicc_without_peak`, `voigt_fwhm`).
+- [x] Add element-based OPTIMADE search: `elements_filter`, `OptimadeSearch.search_elements`, `CrystalStructureResolver.resolve_elements`.
+- [ ] Export `powder_mixture` (`fit_powder_mixture`, `xrd_mass_profile`, `PowderMixtureFit`) in `tools/__init__.py`.
 - [ ] Export `load_2d_image` / `LoadedImage` from the public package API instead of requiring discovery of the `crystal_resolver.image_io` submodule (keep the `notebook` extra requirement explicit).
 - [ ] Ship a `py.typed` marker so type checkers and agent tooling consume the package annotations.
 - [ ] Add a lock file (e.g. `uv.lock` or pinned requirements) so autonomous agent runs are reproducible despite the version ranges in `pyproject.toml`.
@@ -220,7 +225,8 @@ Validation / refinement:
 
 - [ ] Define the compact semantic projection suitable for an LLM/Objective agent.
 - [ ] Add JSON projections (`to_dict()` / `to_json()`) on the tool result dataclasses (`PeakDetectionResult`, `PowderRingDetectionResult`, `ZoneAxisIndexingResult`, `PowderIndexingResult`), omitting raw arrays such as `beam_stop_mask`.
-- [ ] Decide the agent-facing tool manifest: JSON Schema of the public entry points and/or a thin MCP wrapper, built on top of the semantic projection.
+- [ ] Build the agent-facing capability manifest following `docs/agentem-capability-registry-compatibility.md`: internal contract-style manifest plus a minimal flat native-tool JSON Schema (no MCP transport; the doc defers it), built on top of the semantic projection. Register the analysis tools (`resolve_formula`/`resolve_elements`, `detect_reciprocal_peaks`, `index_zone_axes`, `detect_powder_rings`, `index_powder_pattern`) and the promoted helpers (`radial_profile`, `refine_center`, `predict_reflections`, `fit_local_peak`, `fit_multi_voigt`).
+- [ ] Characterize per-capability side effects per the doc's policy (OPTIMADE search has network/cache effects; image tools are pure) instead of claiming every tool is side-effect-free.
 - [ ] Decide explicitly whether a thin high-level `analyze_pattern()` orchestrator (load → detect → index → resolve) is wanted, given the no-monolithic-suite invariant; if yes, keep it a pure composition of the independent tools.
 - [ ] Integrate with AgenTEM only after the standalone resolver and crystallography tools are validated.
 - [ ] In AgenTEM, treat retrieved structures as **external scientific context**, not experimental evidence.
