@@ -2,7 +2,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from py_files.fit_phase_transition import fit_branch, run, transition_model
+from py_files.fit_phase_transition import fit_branch, parse_window_spec, run, transition_model
 
 
 def test_transition_model_midpoint_and_baseline():
@@ -28,6 +28,34 @@ def test_fit_branch_recovers_synthetic_parameters():
     assert abs(fit["sigma_C"] - sigma_true) < 5
     assert abs(fit["a_per_C"] - a_true) < 5e-4
     assert abs(fit["baseline"] - base_true) < 0.01
+
+
+def test_fit_branch_window_recovers_sharp_step_on_gradual_decline():
+    # regression: full-range fits smear the erf into the gradual decline (broad sigma);
+    # the windowed fit must recover the sharp late step
+    rng = np.random.default_rng(3)
+    t = np.linspace(450, 850, 81)
+    slow = np.exp(-0.0015 * (t - 450.0))  # gradual decline 1.0 -> ~0.55
+    step = 0.5 * (1 - __import__("scipy.special", fromlist=["erf"]).erf((t - 790.0) / (np.sqrt(2) * 12.0)))
+    y = 0.9 * slow * step + 0.02 + rng.normal(0, 0.005, t.size)
+    fit = fit_branch(t, y, normalize=True, window_halfwidth=60.0)
+    assert fit["accepted"]
+    assert abs(fit["Tc_C"] - 790.0) < 5
+    assert fit["sigma_C"] < 30  # not the broad full-range solution
+
+
+def test_fit_branch_explicit_window_override():
+    t = np.linspace(450, 850, 81)
+    y = transition_model(t, 5e-4, 790.0, 15.0, 0.02)
+    fit = fit_branch(t, y, window_low=550.0, window_high=850.0)
+    assert fit["explicit_window"]
+    assert fit["window_low_C"] == 550.0 and fit["window_high_C"] == 850.0
+    assert abs(fit["Tc_C"] - 790.0) < 5
+    assert parse_window_spec("p2.49_shoulder:550:850") == ("p2.49_shoulder", 550.0, 850.0)
+    with pytest.raises(ValueError, match="PEAK:LOW:HIGH"):
+        parse_window_spec("p3.22:550")
+    with pytest.raises(ValueError, match="LOW < HIGH"):
+        parse_window_spec("p3.22:850:550")
 
 
 def test_fit_branch_normalized_avoids_raw_scale_degeneracy():

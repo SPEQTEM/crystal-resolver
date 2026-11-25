@@ -1,8 +1,8 @@
 """Fit the phase-transition intensity model to the vanishing peaks vs T.
 
-Model (fitted independently per peak and per branch, on the integrated
-intensities from step 3, each branch trace scaled to its max by default so the
-model's O(1) cold intensity holds — use --no-normalize for raw values):
+Model (fitted independently per peak and per branch, on the RAW integrated
+intensities from step 3 by default — use --normalize to scale each branch trace
+to its max instead):
 
     I(T) = exp(-a * T) * 0.5 * (1 - erf((T - Tc) / (sqrt(2) * sigma))) + baseline
 
@@ -25,7 +25,8 @@ peak's data + fitted curve with the coefficients annotated.
 Example:
     PYTHONPATH=src:py_files:scripts $VENV py_files/fit_phase_transition.py \
         --csv results/series1_thick_20260623/integrated_line_profiles/integrated_intensity_long.csv \
-        --output-dir results/series1_thick_20260623/phase_transition_analysis
+        --output-dir results/series1_thick_20260623/phase_transition_analysis \
+        --window p2.49_shoulder:550:850   # optional explicit window per peak (repeatable)
 """
 
 from __future__ import annotations
@@ -46,6 +47,8 @@ SQRT2 = float(np.sqrt(2.0))
 
 # Vanishing peaks of step 4 (plot_vanishing_peaks.py): region1 + region2 heatmaps.
 DEFAULT_PEAKS = ("p2.49_shoulder", "p3.22", "p3.63")
+# one colour per peak, used for BOTH its data points and its fitted curve
+PEAK_COLORS = {"p2.49_shoulder": "tab:orange", "p3.22": "tab:green", "p3.63": "tab:purple"}
 
 
 def transition_model(temperature: np.ndarray, a: float, tc: float, sigma: float, baseline: float) -> np.ndarray:
@@ -54,18 +57,34 @@ def transition_model(temperature: np.ndarray, a: float, tc: float, sigma: float,
     return np.exp(-a * temperature) * 0.5 * (1.0 - erf((temperature - tc) / (SQRT2 * sigma))) + baseline
 
 
+def locate_transition(temperature: np.ndarray, intensity: np.ndarray) -> float:
+    """Temperature of the steepest drop of the 5-point-smoothed trace (transition location)."""
+    smooth = np.convolve(intensity, np.ones(5) / 5, mode="same")
+    gradient = np.gradient(smooth, temperature)
+    return float(temperature[int(np.argmin(gradient))])
+
+
 def fit_branch(
     temperature: np.ndarray,
     intensity: np.ndarray,
     *,
-    normalize: bool = True,
+    normalize: bool = False,
+    window_halfwidth: float = 60.0,
+    window_low: float | None = None,
+    window_high: float | None = None,
 ) -> dict:
     """Fit :func:`transition_model` to one branch of one peak; returns all coefficients + rms.
 
-    The model assumes O(1) cold intensity (exp(-a*T) -> 1 at T=0), so by default the
-    trace is scaled to its max first (`normalize=True`); the scale is recorded and the
-    baseline/rms are reported in raw units. Multi-start over initial Tc avoids the
-    degenerate corner (huge `a`, tiny `sigma`) that raw-scale data otherwise produces.
+    The fit is restricted to a window: either explicit ``window_low``/``window_high``
+    (human/agent-specified, e.g. a known flat/slightly-sloped range), or +-
+    ``window_halfwidth`` around the automatically located steepest drop of the
+    smoothed trace. Windowing matters because over the full range the model's
+    exp(-a*T) cannot reproduce both a flat cold region and a gradual mid-temperature
+    decline, so the erf step absorbs the decline (broad sigma, biased Tc); in a local
+    window exp(-a*T) is ~linear and the erf step is well identified. By default the
+    RAW integrated intensity is fitted (`normalize=False`); with `normalize=True` the
+    trace is scaled to its max (the model then has O(1) cold intensity) and the scale
+    is recorded with baseline/rms reported in raw units. Multi-start over a/Tc/sigma.
     """
     temperature = np.asarray(temperature, dtype=float)
     intensity = np.asarray(intensity, dtype=float)
@@ -78,29 +97,47 @@ def fit_branch(
         scale = 1.0
     y = intensity / scale
     t_lo, t_hi = float(temperature.min()), float(temperature.max())
-    span = t_hi - t_lo
-    # initial Tc candidates: steepest drop of the smoothed trace + quantiles of the range
-    smooth = np.convolve(y, np.ones(3) / 3, mode="same")
-    tc_gradient = float(temperature[int(np.argmin(np.gradient(smooth, temperature)))])
-    tc_candidates = [tc_gradient] + [t_lo + f * span for f in (0.5, 0.6, 0.7, 0.8)]
-    lower = [0.0, t_lo, 0.5, -np.inf]
-    upper = [0.02, t_hi, span, np.inf]
+    located = locate_transition(temperature, y)
+    if window_low is not None and window_high is not None:
+        w_lo, w_hi = float(window_low), float(window_high)
+    else:
+        w_lo, w_hi = max(t_lo, located - window_halfwidth), min(t_hi, located + window_halfwidth)
+    in_window = (temperature >= w_lo) & (temperature <= w_hi)
+    tt, yy = temperature[in_window], y[in_window]
+    if len(tt) < 5:
+        tt, yy = temperature, y  # window degenerate (edge location); fall back to full range
+        w_lo, w_hi = t_lo, t_hi
+    edge = bool(located <= t_lo + 2 * (temperature[1] - temperature[0]) or
+                located >= t_hi - 2 * (temperature[-1] - temperature[-2]))
+    explicit_window = window_low is not None and window_high is not None
+    span = w_hi - w_lo
+    lower = [0.0, w_lo, 0.5, -np.inf]
+    upper = [0.02, w_hi, max(span, 1.0), np.inf]
+    # data-driven a0 candidates: exp(-a*T_mid) ~ y_mid puts the model on the data scale
+    # (essential on raw intensities, where the level is ~1e-3, not O(1))
+    t_mid = 0.5 * (w_lo + w_hi)
+    y_mid = float(np.nanmedian(yy))
+    a_scale = float(np.log(1.0 / max(y_mid, 1e-12)) / t_mid) if t_mid > 0 else 0.0
+    a_candidates = sorted({0.0, 1e-3, 3e-3, a_scale, 2 * a_scale} - {0.0} | {0.0})
     best = None
-    for tc0 in tc_candidates:
-        p0 = [1e-3, tc0, max(5.0, span / 20), float(np.nanmin(y))]
-        try:
-            popt, _ = curve_fit(transition_model, temperature, y, p0=p0,
-                                bounds=(lower, upper), maxfev=20000)
-        except (RuntimeError, ValueError):
-            continue
-        resid = y - transition_model(temperature, *popt)
-        rms = float(np.sqrt(np.nanmean(resid**2)))
-        if best is None or rms < best[0]:
-            best = (rms, popt)
+    for a0 in a_candidates:
+        for f in np.linspace(0.3, 0.95, 8):
+            for s0 in (8.0, 20.0, 50.0):
+                p0 = [a0, w_lo + f * span, s0, float(np.nanmin(yy))]
+                try:
+                    popt, _ = curve_fit(transition_model, tt, yy, p0=p0,
+                                        bounds=(lower, upper), maxfev=40000)
+                except (RuntimeError, ValueError):
+                    continue
+                resid = yy - transition_model(tt, *popt)
+                rms = float(np.sqrt(np.nanmean(resid**2)))
+                if best is None or rms < best[0]:
+                    best = (rms, popt)
     if best is None:
-        raise RuntimeError("curve_fit failed from all initial Tc guesses")
+        raise RuntimeError("curve_fit failed from all initial guesses")
     rms, popt = best
     a, tc, sigma, baseline = (float(v) for v in popt)
+    baseline_ok = baseline >= -0.1 * float(np.nanmax(np.abs(intensity)))
     return {
         "a_per_C": a,
         "Tc_C": tc,
@@ -109,9 +146,27 @@ def fit_branch(
         "rms": rms * scale,
         "normalized": bool(normalize),
         "scale": scale,
-        "n_points": len(temperature),
-        "accepted": bool(np.isfinite(rms) and t_lo < tc < t_hi and sigma > 0),
+        "n_points": len(tt),
+        "located_C": located,
+        "window_low_C": w_lo,
+        "window_high_C": w_hi,
+        "edge_located": edge,
+        "explicit_window": explicit_window,
+        "accepted": bool(np.isfinite(rms) and w_lo < tc < w_hi and sigma > 0
+                         and baseline_ok and (not edge or explicit_window)),
     }
+
+
+def parse_window_spec(spec: str) -> tuple[str, float, float]:
+    """Parse a `--window PEAK:LOW:HIGH` argument."""
+    try:
+        peak, low, high = spec.split(":")
+        low, high = float(low), float(high)
+    except ValueError:
+        raise ValueError(f"--window expects PEAK:LOW:HIGH, got {spec!r}") from None
+    if not low < high:
+        raise ValueError(f"--window expects LOW < HIGH, got {spec!r}")
+    return peak, low, high
 
 
 def run(
@@ -119,9 +174,15 @@ def run(
     output_dir: Path,
     *,
     peaks: tuple[str, ...] = DEFAULT_PEAKS,
-    normalize: bool = True,
+    normalize: bool = False,
+    window_halfwidth: float = 60.0,
+    windows: dict[str, tuple[float, float]] | None = None,
 ) -> pd.DataFrame:
-    """Fit every peak x branch on the integrated intensities; write CSV + PNGs."""
+    """Fit every peak x branch on the raw integrated intensities; write CSV + PNGs.
+
+    `windows` maps peak -> (low, high) explicit fit windows in °C; peaks without an
+    entry use the automatic window (+-`window_halfwidth` around the located drop).
+    """
     df = pd.read_csv(csv_path)
     if "peak" not in df.columns or "integrated_intensity" not in df.columns:
         raise ValueError(f"{csv_path} must be the LONG integrated CSV (needs 'peak' and 'integrated_intensity' columns)")
@@ -135,10 +196,14 @@ def run(
             raise ValueError(f"peak {peak!r} not found in {csv_path}")
         for branch, group in sub_all.groupby("branch"):
             group = group.sort_values("temperature_c")
-            fit = fit_branch(group["temperature_c"].to_numpy(), group["integrated_intensity"].to_numpy(), normalize=normalize)
+            w = (windows or {}).get(peak)
+            fit = fit_branch(group["temperature_c"].to_numpy(), group["integrated_intensity"].to_numpy(),
+                             normalize=normalize, window_halfwidth=window_halfwidth,
+                             window_low=w[0] if w else None, window_high=w[1] if w else None)
             fit.update(branch=branch, peak=peak, region=str(group["region"].iloc[0]))
             rows.append(fit)
-            grid = np.linspace(group["temperature_c"].min(), group["temperature_c"].max(), 400)
+            # draw the fitted curve only inside the fit window (outside is extrapolation)
+            grid = np.linspace(fit["window_low_C"], fit["window_high_C"], 200)
             # plot fraction of branch max: a/Tc/sigma are scale-invariant, baseline/scale is normalized
             curve = transition_model(grid, fit["a_per_C"], fit["Tc_C"], fit["sigma_C"],
                                      fit["baseline"] / fit["scale"])
@@ -150,12 +215,16 @@ def run(
         fig, ax = plt.subplots(figsize=(9, 5.5))
         text = []
         for peak, t, v, grid, curve, fit in items:
-            ax.plot(t, v, "o", ms=3, alpha=0.7, label=f"{peak} data")
-            ax.plot(grid, curve, "-", lw=1.5, label=f"{peak} fit")
+            color = PEAK_COLORS.get(peak)
+            ax.plot(t, v, "o", ms=3, alpha=0.75, color=color, label=f"{peak} data")
+            ax.plot(grid, curve, "-", lw=1.8, color=color, label=f"{peak} fit")
+            ax.axvspan(fit["window_low_C"], fit["window_high_C"], color="0.9", alpha=0.5, zorder=0)
             ax.axvline(fit["Tc_C"], ls=":", lw=1)
             text.append(f"{peak}: Tc={fit['Tc_C']:.1f} °C, σ={fit['sigma_C']:.1f} °C, "
-                        f"a={fit['a_per_C']:.2e} /°C, baseline={fit['baseline']:.4g}, rms={fit['rms']:.4g}")
-        ylabel = "integrated intensity / branch max"  # traces are always plotted scaled to max
+                        f"a={fit['a_per_C']:.2e} /°C, baseline={fit['baseline']:.4g}, rms={fit['rms']:.4g}, "
+                        f"window=[{fit['window_low_C']:.0f},{fit['window_high_C']:.0f}]"
+                        + (" EDGE" if fit["edge_located"] else ""))
+        ylabel = "integrated intensity / branch max" if normalize else "integrated intensity (raw)"
         ax.set(xlabel="Temperature (°C)", ylabel=ylabel,
                title=f"Phase transition fit (erf + baseline) — {branch}")
         ax.text(0.03, 0.97, "\n".join(text), transform=ax.transAxes, va="top", fontsize=8,
@@ -164,7 +233,9 @@ def run(
         fig.tight_layout()
         fig.savefig(output_dir / f"phase_transition_{branch}_with_baseline.png", dpi=150)
         plt.close(fig)
-    columns = ["branch", "peak", "region", "a_per_C", "Tc_C", "sigma_C", "baseline", "rms", "n_points", "accepted", "normalized", "scale"]
+    columns = ["branch", "peak", "region", "a_per_C", "Tc_C", "sigma_C", "baseline", "rms", "n_points",
+               "accepted", "normalized", "scale", "located_C", "window_low_C", "window_high_C",
+               "edge_located", "explicit_window"]
     out = pd.DataFrame(rows)[columns]
     out.to_csv(output_dir / "transition_fits.csv", index=False)
     return out
@@ -176,10 +247,17 @@ def main() -> None:
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--peaks", nargs="+", default=list(DEFAULT_PEAKS),
                         help="peak columns to fit (default: the step-4 vanishing peaks)")
-    parser.add_argument("--no-normalize", action="store_true",
-                        help="fit raw intensities (default: scale each branch trace to its max first)")
+    parser.add_argument("--normalize", action="store_true",
+                        help="scale each branch trace to its max before fitting (default: raw integrated intensity)")
+    parser.add_argument("--window-halfwidth", type=float, default=60.0,
+                        help="auto fit window half-width in °C around the located steepest drop (default 60)")
+    parser.add_argument("--window", action="append", default=[], metavar="PEAK:LOW:HIGH",
+                        help="explicit fit window in °C for one peak (repeatable), "
+                             "e.g. --window p2.49_shoulder:550:850; overrides auto location for that peak")
     args = parser.parse_args()
-    out = run(args.csv, args.output_dir, peaks=tuple(args.peaks), normalize=not args.no_normalize)
+    windows = {peak: (low, high) for peak, low, high in (parse_window_spec(s) for s in args.window)}
+    out = run(args.csv, args.output_dir, peaks=tuple(args.peaks), normalize=args.normalize,
+              window_halfwidth=args.window_halfwidth, windows=windows)
     print(out.to_string(index=False))
     print("Saved to", args.output_dir)
 
