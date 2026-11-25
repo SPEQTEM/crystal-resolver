@@ -71,6 +71,20 @@ def test_fit_branch_normalized_avoids_raw_scale_degeneracy():
     assert np.isclose(fit["scale"], np.nanmax(np.abs(y)))
 
 
+def test_fit_branch_no_exp_recovers_erf_step():
+    from py_files.fit_phase_transition import erf_step_model
+
+    rng = np.random.default_rng(3)
+    t = np.linspace(450, 850, 81)
+    y = erf_step_model(t, 0.003, 790.0, 15.0, 2e-4) + rng.normal(0, 2e-5, t.size)
+    fit = fit_branch(t, y, normalize=False, use_exp=False, window_halfwidth=60.0)
+    assert fit["accepted"]
+    assert fit["a_per_C"] == 0.0 and not fit["use_exp"]
+    assert abs(fit["Tc_C"] - 790.0) < 5
+    assert abs(fit["sigma_C"] - 15.0) < 5
+    assert abs(fit["amplitude"] - 0.003) < 5e-4
+
+
 def _long_csv(tmp_path, peaks=("p3.22", "p3.63")):
     rows = []
     for peak in peaks:

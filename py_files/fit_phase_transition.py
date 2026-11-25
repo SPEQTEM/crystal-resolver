@@ -4,11 +4,15 @@ Model (fitted independently per peak and per branch, on the RAW integrated
 intensities from step 3 by default — use --normalize to scale each branch trace
 to its max instead):
 
-    I(T) = exp(-a * T) * 0.5 * (1 - erf((T - Tc) / (sqrt(2) * sigma))) + baseline
+    I(T) = A * exp(-a * T) * 0.5 * (1 - erf((T - Tc) / (sqrt(2) * sigma))) + baseline
 
 `Tc` is the transition temperature (the erf midpoint), `sigma` the transition
 width, `a` an exponential decay of the cold-state intensity with temperature,
-and `baseline` a constant offset. Fitted with `scipy.optimize.curve_fit`.
+`A` a free amplitude (carries the overall scale on raw intensities, so `a` does not
+have to), and `baseline` a constant offset. Fitted with `scipy.optimize.curve_fit`.
+`--a-max` caps `a` so exp(-a*T) stays ~linear over the fit window and the degenerate
+large-a/step-like solution is excluded. With `--no-exp` the exponential term is
+dropped: I(T) = amplitude * 0.5 * (1 - erf(...)) + baseline.
 
 Input is the step-3 long table `integrated_line_profiles/integrated_intensity_long.csv`
 (columns: frame_index, temperature_c, branch, region, peak, seed_d, center_used,
@@ -57,6 +61,43 @@ def transition_model(temperature: np.ndarray, a: float, tc: float, sigma: float,
     return np.exp(-a * temperature) * 0.5 * (1.0 - erf((temperature - tc) / (SQRT2 * sigma))) + baseline
 
 
+def erf_step_model(temperature: np.ndarray, amplitude: float, tc: float, sigma: float, baseline: float) -> np.ndarray:
+    """I(T) = amplitude * 0.5 * (1 - erf((T - Tc) / (sqrt(2) * sigma))) + baseline (no exponential term)."""
+    temperature = np.asarray(temperature, dtype=float)
+    return amplitude * 0.5 * (1.0 - erf((temperature - tc) / (SQRT2 * sigma))) + baseline
+
+
+def transition_model_sb(temperature: np.ndarray, baseline: float, scale: float, a: float, tc: float, sigma: float) -> np.ndarray:
+    """Colleague's variant (TODO ee67e31): I(T) = baseline + (scale - baseline) * exp(-a*T) * 0.5 * (1 - erf(...)).
+
+    `baseline` is the hot-state floor and `scale` the cold-state level, so the
+    amplitude and the offset are linked instead of free.
+    """
+    temperature = np.asarray(temperature, dtype=float)
+    return (baseline + (scale - baseline) * np.exp(-a * temperature)
+            * 0.5 * (1.0 - erf((temperature - tc) / (SQRT2 * sigma))))
+
+
+def transition_model_amp_lin(temperature: np.ndarray, amplitude: float, a: float, tc: float, sigma: float,
+                             b0: float, b1: float) -> np.ndarray:
+    """I(T) = amplitude * exp(-a*T) * 0.5 * (1 - erf(...)) + b0 + b1*T (linear baseline)."""
+    temperature = np.asarray(temperature, dtype=float)
+    return (amplitude * np.exp(-a * temperature) * 0.5 * (1.0 - erf((temperature - tc) / (SQRT2 * sigma)))
+            + b0 + b1 * temperature)
+
+
+def transition_model_amp(temperature: np.ndarray, amplitude: float, a: float, tc: float, sigma: float, baseline: float) -> np.ndarray:
+    """I(T) = amplitude * exp(-a*T) * 0.5 * (1 - erf(...)) + baseline.
+
+    Same shape as :func:`transition_model` but with a free amplitude, so that on RAW
+    intensities `a` does not have to absorb the overall scale (which is what makes the
+    large-a degenerate solution possible when `a` is uncapped). With a capped `a`, the
+    exponential stays ~linear over the fit window and amplitude carries the scale.
+    """
+    temperature = np.asarray(temperature, dtype=float)
+    return amplitude * np.exp(-a * temperature) * 0.5 * (1.0 - erf((temperature - tc) / (SQRT2 * sigma))) + baseline
+
+
 def locate_transition(temperature: np.ndarray, intensity: np.ndarray) -> float:
     """Temperature of the steepest drop of the 5-point-smoothed trace (transition location)."""
     smooth = np.convolve(intensity, np.ones(5) / 5, mode="same")
@@ -72,6 +113,11 @@ def fit_branch(
     window_halfwidth: float = 60.0,
     window_low: float | None = None,
     window_high: float | None = None,
+    use_exp: bool = True,
+    a_max: float = 0.02,
+    linear_baseline: bool = False,
+    model: str = "amp",
+    single_start: bool = False,
 ) -> dict:
     """Fit :func:`transition_model` to one branch of one peak; returns all coefficients + rms.
 
@@ -111,38 +157,103 @@ def fit_branch(
                 located >= t_hi - 2 * (temperature[-1] - temperature[-2]))
     explicit_window = window_low is not None and window_high is not None
     span = w_hi - w_lo
-    lower = [0.0, w_lo, 0.5, -np.inf]
-    upper = [0.02, w_hi, max(span, 1.0), np.inf]
-    # data-driven a0 candidates: exp(-a*T_mid) ~ y_mid puts the model on the data scale
-    # (essential on raw intensities, where the level is ~1e-3, not O(1))
-    t_mid = 0.5 * (w_lo + w_hi)
     y_mid = float(np.nanmedian(yy))
+    t_mid = 0.5 * (w_lo + w_hi)
+    slope0 = float((yy[-1] - yy[0]) / (tt[-1] - tt[0])) if len(tt) > 1 else 0.0
+    sb = model == "sb"
+    a_cap = min(a_max, 0.02)
     a_scale = float(np.log(1.0 / max(y_mid, 1e-12)) / t_mid) if t_mid > 0 else 0.0
-    a_candidates = sorted({0.0, 1e-3, 3e-3, a_scale, 2 * a_scale} - {0.0} | {0.0})
+    if sb:
+        # colleague's model (TODO ee67e31): baseline + (scale - baseline) * exp(-a*T) * erf-part
+        model_fn = transition_model_sb
+        lower = [-np.inf, 0.0, 0.0, w_lo, 0.5]
+        upper = [np.inf, np.inf, a_cap, w_hi, max(span, 1.0)]
+        a_candidates = sorted({0.0, 1e-3, 3e-3, a_scale, 2 * a_scale})
+        a_candidates = [c for c in a_candidates if c <= a_cap] or [0.0]
+    elif use_exp:
+        # free amplitude so `a` need not absorb the raw scale; cap a so exp(-a*T)
+        # stays ~linear over the window (a*span << 1) — a large a makes the
+        # exponential absorb the decline and the erf collapse to a step
+        model_fn = transition_model_amp_lin if linear_baseline else transition_model_amp
+        lower = [0.0, 0.0, w_lo, 0.5] + [-np.inf] * (2 if linear_baseline else 1)
+        upper = [np.inf, a_cap, w_hi, max(span, 1.0)] + [np.inf] * (2 if linear_baseline else 1)
+        a_candidates = sorted({0.0, 1e-3, 3e-3, a_scale, 2 * a_scale})
+        a_candidates = [c for c in a_candidates if c <= a_cap] or [0.0]
+    else:
+        model_fn = erf_step_model  # constant-baseline no-exp variant only
+        lower = [0.0, w_lo, 0.5, -np.inf]
+        upper = [np.inf, w_hi, max(span, 1.0), np.inf]
+        a_candidates = [None]  # amplitude-only parameterisation
     best = None
+    if single_start:
+        a_candidates = [0.0]
+        f_grid = [0.5]
+        s_grid = (20.0,)
+    else:
+        f_grid = np.linspace(0.3, 0.95, 8)
+        s_grid = (8.0, 20.0, 50.0)
     for a0 in a_candidates:
-        for f in np.linspace(0.3, 0.95, 8):
-            for s0 in (8.0, 20.0, 50.0):
-                p0 = [a0, w_lo + f * span, s0, float(np.nanmin(yy))]
-                try:
-                    popt, _ = curve_fit(transition_model, tt, yy, p0=p0,
-                                        bounds=(lower, upper), maxfev=40000)
-                except (RuntimeError, ValueError):
-                    continue
-                resid = yy - transition_model(tt, *popt)
-                rms = float(np.sqrt(np.nanmean(resid**2)))
-                if best is None or rms < best[0]:
-                    best = (rms, popt)
+        if sb:
+            bases = [[float(np.nanmin(yy)), float(np.nanmax(yy)), a0]]
+        elif use_exp:
+            amp0 = y_mid / max(np.exp(-a0 * t_mid), 1e-12)
+            bases = [[f_, a0] for f_ in (amp0, 2.0 * amp0, float(np.nanmax(yy)))]
+        else:
+            bases = [[f_] for f_ in (max(2.0 * y_mid, 1e-12), 2.0 * max(2.0 * y_mid, 1e-12), float(np.nanmax(yy)))]
+        for base in bases:
+            for f in f_grid:
+                for s0 in s_grid:
+                    p0 = base + [w_lo + f * span, s0]
+                    if sb:
+                        pass  # baseline/scale already in base
+                    elif use_exp and linear_baseline:
+                        p0 = p0 + [float(np.nanmin(yy)), slope0]
+                    else:
+                        p0 = p0 + [float(np.nanmin(yy))]
+                    try:
+                        popt, pcov = curve_fit(model_fn, tt, yy, p0=p0,
+                                               bounds=(lower, upper), maxfev=40000)
+                    except (RuntimeError, ValueError):
+                        continue
+                    resid = yy - model_fn(tt, *popt)
+                    rms = float(np.sqrt(np.nanmean(resid**2)))
+                    if best is None or rms < best[0]:
+                        best = (rms, popt, pcov)
     if best is None:
         raise RuntimeError("curve_fit failed from all initial guesses")
-    rms, popt = best
-    a, tc, sigma, baseline = (float(v) for v in popt)
+    rms, popt, pcov = best
+    with np.errstate(all="ignore"):
+        perr = np.sqrt(np.diag(pcov)) if pcov is not None else np.full(len(popt), np.nan)
+    if sb:
+        baseline, amplitude, a, tc, sigma = (float(v) for v in popt)
+        slope = 0.0
+        tc_err, sigma_err = float(perr[3]), float(perr[4])
+    elif use_exp:
+        if linear_baseline:
+            amplitude, a, tc, sigma, baseline, slope = (float(v) for v in popt)
+            tc_err, sigma_err = float(perr[2]), float(perr[3])
+        else:
+            amplitude, a, tc, sigma, baseline = (float(v) for v in popt)
+            slope = 0.0
+            tc_err, sigma_err = float(perr[2]), float(perr[3])
+    else:
+        amplitude, tc, sigma, baseline = (float(v) for v in popt)
+        a = 0.0
+        slope = 0.0
+        tc_err, sigma_err = float(perr[1]), float(perr[2])
     baseline_ok = baseline >= -0.1 * float(np.nanmax(np.abs(intensity)))
     return {
         "a_per_C": a,
+        "a_max": float(a_max),
+        "amplitude": amplitude * scale,
+        "use_exp": bool(use_exp),
+        "model": model,
         "Tc_C": tc,
+        "Tc_err": tc_err,
         "sigma_C": sigma,
+        "sigma_err": sigma_err,
         "baseline": baseline * scale,
+        "baseline_slope_per_C": slope * scale,
         "rms": rms * scale,
         "normalized": bool(normalize),
         "scale": scale,
@@ -177,11 +288,21 @@ def run(
     normalize: bool = False,
     window_halfwidth: float = 60.0,
     windows: dict[str, tuple[float, float]] | None = None,
+    no_window: bool = False,
+    use_exp: bool = True,
+    a_max: float = 0.02,
+    linear_baseline: bool = False,
+    model: str = "amp",
+    single_start: bool = False,
+    branches: tuple[str, ...] = ("heating", "cooling"),
+    tag: str = "",
 ) -> pd.DataFrame:
     """Fit every peak x branch on the raw integrated intensities; write CSV + PNGs.
 
     `windows` maps peak -> (low, high) explicit fit windows in °C; peaks without an
     entry use the automatic window (+-`window_halfwidth` around the located drop).
+    `no_window=True` fits the full temperature range. `tag` suffixes the output files
+    (e.g. tag="nowindow_raw" -> phase_transition_heating_with_baseline_nowindow_raw.png).
     """
     df = pd.read_csv(csv_path)
     if "peak" not in df.columns or "integrated_intensity" not in df.columns:
@@ -195,18 +316,35 @@ def run(
         if sub_all.empty:
             raise ValueError(f"peak {peak!r} not found in {csv_path}")
         for branch, group in sub_all.groupby("branch"):
+            if branch not in branches:
+                continue
             group = group.sort_values("temperature_c")
             w = (windows or {}).get(peak)
             fit = fit_branch(group["temperature_c"].to_numpy(), group["integrated_intensity"].to_numpy(),
-                             normalize=normalize, window_halfwidth=window_halfwidth,
-                             window_low=w[0] if w else None, window_high=w[1] if w else None)
+                             normalize=normalize,
+                             window_halfwidth=1e12 if no_window else window_halfwidth,
+                             window_low=w[0] if w else None, window_high=w[1] if w else None,
+                             use_exp=use_exp, a_max=a_max, linear_baseline=linear_baseline, model=model,
+                             single_start=single_start)
             fit.update(branch=branch, peak=peak, region=str(group["region"].iloc[0]))
             rows.append(fit)
-            # draw the fitted curve only inside the fit window (outside is extrapolation)
-            grid = np.linspace(fit["window_low_C"], fit["window_high_C"], 200)
+            # draw the fitted curve over the FULL branch range (the fit itself used the window)
+            grid = np.linspace(float(np.nanmin(group["temperature_c"])), float(np.nanmax(group["temperature_c"])), 200)
             # plot fraction of branch max: a/Tc/sigma are scale-invariant, baseline/scale is normalized
-            curve = transition_model(grid, fit["a_per_C"], fit["Tc_C"], fit["sigma_C"],
-                                     fit["baseline"] / fit["scale"])
+            if fit["model"] == "sb":
+                curve = transition_model_sb(grid, fit["baseline"] / fit["scale"], fit["amplitude"] / fit["scale"],
+                                            fit["a_per_C"], fit["Tc_C"], fit["sigma_C"])
+            elif fit["use_exp"]:
+                if fit["baseline_slope_per_C"] != 0.0:
+                    curve = transition_model_amp_lin(grid, fit["amplitude"] / fit["scale"], fit["a_per_C"],
+                                                     fit["Tc_C"], fit["sigma_C"], fit["baseline"] / fit["scale"],
+                                                     fit["baseline_slope_per_C"] / fit["scale"])
+                else:
+                    curve = transition_model_amp(grid, fit["amplitude"] / fit["scale"], fit["a_per_C"],
+                                                 fit["Tc_C"], fit["sigma_C"], fit["baseline"] / fit["scale"])
+            else:
+                curve = erf_step_model(grid, fit["amplitude"] / fit["scale"], fit["Tc_C"], fit["sigma_C"],
+                                       fit["baseline"] / fit["scale"])
             curves.setdefault(branch, []).append(
                 (peak, group["temperature_c"].to_numpy(), group["integrated_intensity"].to_numpy() / fit["scale"],
                  grid, curve, fit)
@@ -218,26 +356,27 @@ def run(
             color = PEAK_COLORS.get(peak)
             ax.plot(t, v, "o", ms=3, alpha=0.75, color=color, label=f"{peak} data")
             ax.plot(grid, curve, "-", lw=1.8, color=color, label=f"{peak} fit")
-            ax.axvspan(fit["window_low_C"], fit["window_high_C"], color="0.9", alpha=0.5, zorder=0)
             ax.axvline(fit["Tc_C"], ls=":", lw=1)
-            text.append(f"{peak}: Tc={fit['Tc_C']:.1f} °C, σ={fit['sigma_C']:.1f} °C, "
-                        f"a={fit['a_per_C']:.2e} /°C, baseline={fit['baseline']:.4g}, rms={fit['rms']:.4g}, "
-                        f"window=[{fit['window_low_C']:.0f},{fit['window_high_C']:.0f}]"
-                        + (" EDGE" if fit["edge_located"] else ""))
+            text.append(f"{peak}: Tc={fit['Tc_C']:.1f}±{fit['Tc_err']:.1f} °C, "
+                        f"σ={fit['sigma_C']:.1f} °C")
         ylabel = "integrated intensity / branch max" if normalize else "integrated intensity (raw)"
         ax.set(xlabel="Temperature (°C)", ylabel=ylabel,
-               title=f"Phase transition fit (erf + baseline) — {branch}")
+               title=f"Phase transition fit ({'erf·exp' if use_exp else 'erf step, no exp'} + baseline) — {branch}")
         ax.text(0.03, 0.97, "\n".join(text), transform=ax.transAxes, va="top", fontsize=8,
                 bbox={"boxstyle": "round", "fc": "white", "ec": "0.7", "alpha": 0.9})
         ax.legend(fontsize=7)
         fig.tight_layout()
-        fig.savefig(output_dir / f"phase_transition_{branch}_with_baseline.png", dpi=150)
+        suffix = f"_{tag}" if tag else ""
+        fig.savefig(output_dir / f"phase_transition_{branch}_with_baseline{suffix}.png", dpi=150)
         plt.close(fig)
-    columns = ["branch", "peak", "region", "a_per_C", "Tc_C", "sigma_C", "baseline", "rms", "n_points",
+    columns = ["branch", "peak", "region", "model", "a_per_C", "a_max", "amplitude", "use_exp", "Tc_C", "Tc_err",
+               "sigma_C", "sigma_err",
+               "baseline", "baseline_slope_per_C", "rms", "n_points",
                "accepted", "normalized", "scale", "located_C", "window_low_C", "window_high_C",
                "edge_located", "explicit_window"]
     out = pd.DataFrame(rows)[columns]
-    out.to_csv(output_dir / "transition_fits.csv", index=False)
+    suffix = f"_{tag}" if tag else ""
+    out.to_csv(output_dir / f"transition_fits{suffix}.csv", index=False)
     return out
 
 
@@ -254,10 +393,32 @@ def main() -> None:
     parser.add_argument("--window", action="append", default=[], metavar="PEAK:LOW:HIGH",
                         help="explicit fit window in °C for one peak (repeatable), "
                              "e.g. --window p2.49_shoulder:550:850; overrides auto location for that peak")
+    parser.add_argument("--no-window", action="store_true",
+                        help="fit the full temperature range (no local window)")
+    parser.add_argument("--no-exp", action="store_true",
+                        help="drop the exp(-a*T) term: fit amplitude * 0.5*(1-erf(...)) + baseline instead")
+    parser.add_argument("--a-max", type=float, default=0.02,
+                        help="upper bound for a in 1/°C (default 0.02); small values keep exp(-a*T) "
+                             "~linear over the fit window and prevent the degenerate large-a solution")
+    parser.add_argument("--linear-baseline", action="store_true",
+                        help="use a linear baseline b0 + b1*T instead of a constant (exp model only)")
+    parser.add_argument("--model", choices=["amp", "sb"], default="amp",
+                        help="'amp': A*exp(-aT)*erf-part + baseline; 'sb': colleague's baseline + "
+                             "(scale-baseline)*exp(-aT)*erf-part (TODO ee67e31)")
+    parser.add_argument("--branches", nargs="+", default=["heating", "cooling"],
+                        choices=["heating", "cooling"], help="branches to fit (default: both)")
+    parser.add_argument("--single-start", action="store_true",
+                        help="single curve_fit start at mid-window, a0=0, sigma0=20 (no multi-start grid)")
+    parser.add_argument("--tag", default="",
+                        help="suffix for output files, e.g. --tag nowindow_raw -> "
+                             "phase_transition_heating_with_baseline_nowindow_raw.png")
     args = parser.parse_args()
     windows = {peak: (low, high) for peak, low, high in (parse_window_spec(s) for s in args.window)}
     out = run(args.csv, args.output_dir, peaks=tuple(args.peaks), normalize=args.normalize,
-              window_halfwidth=args.window_halfwidth, windows=windows)
+              window_halfwidth=args.window_halfwidth, windows=windows,
+              no_window=args.no_window, use_exp=not args.no_exp, a_max=args.a_max,
+              linear_baseline=args.linear_baseline, model=args.model, single_start=args.single_start,
+              branches=tuple(args.branches), tag=args.tag)
     print(out.to_string(index=False))
     print("Saved to", args.output_dir)
 
