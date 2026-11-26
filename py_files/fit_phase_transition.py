@@ -118,6 +118,9 @@ def fit_branch(
     linear_baseline: bool = False,
     model: str = "amp",
     single_start: bool = False,
+    tc_low: float | None = None,
+    tc_high: float | None = None,
+    baseline_min: float | None = None,
 ) -> dict:
     """Fit :func:`transition_model` to one branch of one peak; returns all coefficients + rms.
 
@@ -157,17 +160,21 @@ def fit_branch(
                 located >= t_hi - 2 * (temperature[-1] - temperature[-2]))
     explicit_window = window_low is not None and window_high is not None
     span = w_hi - w_lo
+    # Tc search/bounds range: defaults to the data window, can be narrowed via tc_low/tc_high
+    tc_lo, tc_hi = (tc_low if tc_low is not None else w_lo), (tc_high if tc_high is not None else w_hi)
+    tc_span = tc_hi - tc_lo
     y_mid = float(np.nanmedian(yy))
     t_mid = 0.5 * (w_lo + w_hi)
     slope0 = float((yy[-1] - yy[0]) / (tt[-1] - tt[0])) if len(tt) > 1 else 0.0
     sb = model == "sb"
     a_cap = min(a_max, 0.02)
     a_scale = float(np.log(1.0 / max(y_mid, 1e-12)) / t_mid) if t_mid > 0 else 0.0
+    bmin = -np.inf if baseline_min is None else float(baseline_min)
     if sb:
         # colleague's model (TODO ee67e31): baseline + (scale - baseline) * exp(-a*T) * erf-part
         model_fn = transition_model_sb
-        lower = [-np.inf, 0.0, 0.0, w_lo, 0.5]
-        upper = [np.inf, np.inf, a_cap, w_hi, max(span, 1.0)]
+        lower = [bmin, 0.0, 0.0, tc_lo, 0.5]
+        upper = [np.inf, np.inf, a_cap, tc_hi, max(span, 1.0)]
         a_candidates = sorted({0.0, 1e-3, 3e-3, a_scale, 2 * a_scale})
         a_candidates = [c for c in a_candidates if c <= a_cap] or [0.0]
     elif use_exp:
@@ -175,14 +182,14 @@ def fit_branch(
         # stays ~linear over the window (a*span << 1) — a large a makes the
         # exponential absorb the decline and the erf collapse to a step
         model_fn = transition_model_amp_lin if linear_baseline else transition_model_amp
-        lower = [0.0, 0.0, w_lo, 0.5] + [-np.inf] * (2 if linear_baseline else 1)
-        upper = [np.inf, a_cap, w_hi, max(span, 1.0)] + [np.inf] * (2 if linear_baseline else 1)
+        lower = [0.0, 0.0, tc_lo, 0.5] + ([bmin, -np.inf] if linear_baseline else [bmin])
+        upper = [np.inf, a_cap, tc_hi, max(span, 1.0)] + [np.inf] * (2 if linear_baseline else 1)
         a_candidates = sorted({0.0, 1e-3, 3e-3, a_scale, 2 * a_scale})
         a_candidates = [c for c in a_candidates if c <= a_cap] or [0.0]
     else:
         model_fn = erf_step_model  # constant-baseline no-exp variant only
-        lower = [0.0, w_lo, 0.5, -np.inf]
-        upper = [np.inf, w_hi, max(span, 1.0), np.inf]
+        lower = [0.0, tc_lo, 0.5, bmin]
+        upper = [np.inf, tc_hi, max(span, 1.0), np.inf]
         a_candidates = [None]  # amplitude-only parameterisation
     best = None
     if single_start:
@@ -194,7 +201,7 @@ def fit_branch(
         s_grid = (8.0, 20.0, 50.0)
     for a0 in a_candidates:
         if sb:
-            bases = [[float(np.nanmin(yy)), float(np.nanmax(yy)), a0]]
+            bases = [[max(float(np.nanmin(yy)), bmin), float(np.nanmax(yy)), a0]]
         elif use_exp:
             amp0 = y_mid / max(np.exp(-a0 * t_mid), 1e-12)
             bases = [[f_, a0] for f_ in (amp0, 2.0 * amp0, float(np.nanmax(yy)))]
@@ -203,13 +210,13 @@ def fit_branch(
         for base in bases:
             for f in f_grid:
                 for s0 in s_grid:
-                    p0 = base + [w_lo + f * span, s0]
+                    p0 = base + [tc_lo + f * tc_span, s0]
                     if sb:
                         pass  # baseline/scale already in base
                     elif use_exp and linear_baseline:
-                        p0 = p0 + [float(np.nanmin(yy)), slope0]
+                        p0 = p0 + [max(float(np.nanmin(yy)), bmin), slope0]
                     else:
-                        p0 = p0 + [float(np.nanmin(yy))]
+                        p0 = p0 + [max(float(np.nanmin(yy)), bmin)]
                     try:
                         popt, pcov = curve_fit(model_fn, tt, yy, p0=p0,
                                                bounds=(lower, upper), maxfev=40000)
@@ -242,6 +249,11 @@ def fit_branch(
         slope = 0.0
         tc_err, sigma_err = float(perr[1]), float(perr[2])
     baseline_ok = baseline >= -0.1 * float(np.nanmax(np.abs(intensity)))
+    # Tc sitting on the edge of the DATA range means the transition is not contained
+    # in the measured range -> the fit should be flagged, not accepted silently
+    dt = float(temperature[1] - temperature[0]) if len(temperature) > 1 else 1.0
+    tc_at_data_edge = bool(tc <= w_lo + 1e-9 or tc >= w_hi - 1e-9 or
+                           abs(tc - w_lo) < dt or abs(tc - w_hi) < dt)
     return {
         "a_per_C": a,
         "a_max": float(a_max),
@@ -261,10 +273,14 @@ def fit_branch(
         "located_C": located,
         "window_low_C": w_lo,
         "window_high_C": w_hi,
+        "tc_range_low_C": tc_lo,
+        "tc_range_high_C": tc_hi,
         "edge_located": edge,
         "explicit_window": explicit_window,
+        "tc_at_data_edge": tc_at_data_edge,
         "accepted": bool(np.isfinite(rms) and w_lo < tc < w_hi and sigma > 0
-                         and baseline_ok and (not edge or explicit_window)),
+                         and baseline_ok and not tc_at_data_edge
+                         and (not edge or explicit_window)),
     }
 
 
@@ -294,6 +310,8 @@ def run(
     linear_baseline: bool = False,
     model: str = "amp",
     single_start: bool = False,
+    tc_range: tuple[float, float] | None = None,
+    baseline_min: float | None = None,
     branches: tuple[str, ...] = ("heating", "cooling"),
     tag: str = "",
 ) -> pd.DataFrame:
@@ -325,7 +343,10 @@ def run(
                              window_halfwidth=1e12 if no_window else window_halfwidth,
                              window_low=w[0] if w else None, window_high=w[1] if w else None,
                              use_exp=use_exp, a_max=a_max, linear_baseline=linear_baseline, model=model,
-                             single_start=single_start)
+                             single_start=single_start,
+                             tc_low=tc_range[0] if tc_range else None,
+                             tc_high=tc_range[1] if tc_range else None,
+                             baseline_min=baseline_min)
             fit.update(branch=branch, peak=peak, region=str(group["region"].iloc[0]))
             rows.append(fit)
             # draw the fitted curve over the FULL branch range (the fit itself used the window)
@@ -351,20 +372,19 @@ def run(
             )
     for branch, items in curves.items():
         fig, ax = plt.subplots(figsize=(9, 5.5))
-        text = []
         for peak, t, v, grid, curve, fit in items:
             color = PEAK_COLORS.get(peak)
-            ax.plot(t, v, "o", ms=3, alpha=0.75, color=color, label=f"{peak} data")
-            ax.plot(grid, curve, "-", lw=1.8, color=color, label=f"{peak} fit")
+            region = fit["region"]
+            edge_note = "  [Tc AT DATA EDGE — extend temperature range]" if fit["tc_at_data_edge"] else ""
+            ax.plot(t, v, "o", ms=3, alpha=0.75, color=color, label=f"{peak} ({region})")
+            ax.plot(grid, curve, "-", lw=1.8, color=color,
+                    label=f"{peak} ({region}): Tc={fit['Tc_C']:.1f}±{fit['Tc_err']:.1f} °C, "
+                          f"σ={fit['sigma_C']:.1f} °C{edge_note}")
             ax.axvline(fit["Tc_C"], ls=":", lw=1)
-            text.append(f"{peak}: Tc={fit['Tc_C']:.1f}±{fit['Tc_err']:.1f} °C, "
-                        f"σ={fit['sigma_C']:.1f} °C")
         ylabel = "integrated intensity / branch max" if normalize else "integrated intensity (raw)"
         ax.set(xlabel="Temperature (°C)", ylabel=ylabel,
                title=f"Phase transition fit ({'erf·exp' if use_exp else 'erf step, no exp'} + baseline) — {branch}")
-        ax.text(0.03, 0.97, "\n".join(text), transform=ax.transAxes, va="top", fontsize=8,
-                bbox={"boxstyle": "round", "fc": "white", "ec": "0.7", "alpha": 0.9})
-        ax.legend(fontsize=7)
+        ax.legend(fontsize=7, loc="upper right")
         fig.tight_layout()
         suffix = f"_{tag}" if tag else ""
         fig.savefig(output_dir / f"phase_transition_{branch}_with_baseline{suffix}.png", dpi=150)
@@ -373,7 +393,7 @@ def run(
                "sigma_C", "sigma_err",
                "baseline", "baseline_slope_per_C", "rms", "n_points",
                "accepted", "normalized", "scale", "located_C", "window_low_C", "window_high_C",
-               "edge_located", "explicit_window"]
+               "tc_range_low_C", "tc_range_high_C", "tc_at_data_edge", "edge_located", "explicit_window"]
     out = pd.DataFrame(rows)[columns]
     suffix = f"_{tag}" if tag else ""
     out.to_csv(output_dir / f"transition_fits{suffix}.csv", index=False)
@@ -409,15 +429,31 @@ def main() -> None:
                         choices=["heating", "cooling"], help="branches to fit (default: both)")
     parser.add_argument("--single-start", action="store_true",
                         help="single curve_fit start at mid-window, a0=0, sigma0=20 (no multi-start grid)")
+    parser.add_argument("--tc-range", type=str, default=None, metavar="LOW:HIGH",
+                        help="range where Tc is searched/bounded (default: same as the data window); "
+                             "e.g. --tc-range 750:820 fits the full window but restricts Tc to 750-820")
+    parser.add_argument("--baseline-min", type=float, default=None,
+                        help="lower bound for the baseline parameter (default: unbounded); "
+                             "e.g. --baseline-min 0 forces a non-negative baseline")
     parser.add_argument("--tag", default="",
                         help="suffix for output files, e.g. --tag nowindow_raw -> "
                              "phase_transition_heating_with_baseline_nowindow_raw.png")
     args = parser.parse_args()
     windows = {peak: (low, high) for peak, low, high in (parse_window_spec(s) for s in args.window)}
+    tc_range = None
+    if args.tc_range is not None:
+        try:
+            lo, hi = (float(v) for v in args.tc_range.split(":"))
+        except ValueError:
+            raise ValueError(f"--tc-range expects LOW:HIGH, got {args.tc_range!r}") from None
+        if not lo < hi:
+            raise ValueError(f"--tc-range expects LOW < HIGH, got {args.tc_range!r}")
+        tc_range = (lo, hi)
     out = run(args.csv, args.output_dir, peaks=tuple(args.peaks), normalize=args.normalize,
               window_halfwidth=args.window_halfwidth, windows=windows,
               no_window=args.no_window, use_exp=not args.no_exp, a_max=args.a_max,
               linear_baseline=args.linear_baseline, model=args.model, single_start=args.single_start,
+              tc_range=tc_range, baseline_min=args.baseline_min,
               branches=tuple(args.branches), tag=args.tag)
     print(out.to_string(index=False))
     print("Saved to", args.output_dir)
