@@ -10,6 +10,7 @@ build/
 .cache/
 results/
 /notebooks/
+/docs/
 /scripts/
 /py_files/
 /tests/
