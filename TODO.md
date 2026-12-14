@@ -19,9 +19,9 @@ This file is the shared continuity point between development discussions and loc
 
 ## Immediate validation
 
-- [ ] Clone/pull the repository into the local Codex development environment.
-- [ ] Create/activate a virtual environment and install `.[dev,notebook]` dependencies.
-- [ ] Run the complete test suite with real `pymatgen` and `optimade` installed.
+- [x] Clone/pull the repository into the local Codex development environment.
+- [x] Create/activate a virtual environment and install `.[dev,notebook]` dependencies.
+- [x] Run the complete test suite with real `pymatgen` and `optimade` installed. (89 tests pass; plus 11 local-only tests under `scripts/`)
 - [ ] Open `notebooks/debug_pipeline.ipynb` and execute the synthetic end-to-end path top to bottom.
 - [ ] Open `notebooks/debug_powder.ipynb` and execute the synthetic powder path top to bottom.
 - [ ] Fix any API/version mismatches exposed by the live environment.
@@ -59,10 +59,12 @@ Design invariants:
 
 Validation / refinement:
 
-- [ ] Run the synthetic reciprocal-peak tests in the local environment.
+- [x] Run the synthetic reciprocal-peak tests in the local environment. (7 tests pass)
 - [ ] Validate TEM FFT peak detection and reciprocal calibration on real HRTEM images with known lattice fringes.
 - [ ] Validate DP peak detection and reciprocal calibration on real SAED/NBED patterns with both visible and saturated direct beams.
 - [ ] Validate diffraction-center recovery when the direct beam is shifted from detector center.
+- [x] Add `tools/masks`: `polygon_mask` (scanline rasterizer with `margin_px` dilation; ~40 ms for a 166-vertex polygon on 2048×2048 incl. 15 px margin), `mask_to_polygon` (marching-squares outer contour + Douglas–Peucker `tolerance_px`; concave outlines preserved, unlike a convex hull), and `estimate_beam_stop_mask` (threshold-based stop-shadow estimate: dark `< dark_threshold` (default 0.5×median), size-filtered connected component at/near `center_xy`, hole fill, optional dilation). Validated on `series1_thick/image_1444_455.0.tiff`: estimated beam-stop contour reaches IoU 0.90 (pad 15) / 0.85 (pad 10) against the hardcoded 13-vertex mask (+15 px margin); figure in `results/niobium_temperature_series1_thick/beam_stopper_mask/`. One-time cost ~0.5 s per 2048×2048 frame; reuse the stored mask across a series.
+- [x] REMINDER (2026-11-25): verify `py_files/fit_phase_transition.py` + `tests/test_fit_phase_transition.py` are COMMITTED AND PUSHED on `building_capability_manifest` (`git ls-files` both; `git log origin/building_capability_manifest -- py_files/fit_phase_transition.py`). Verified 2026-11-26: both tracked and pushed at `f8a1dc4` on `origin/building_capability_manifest` (also `py_files/plot_phase_transition_summary.py`). The erf phase-transition fit was previously LOST because it lived only in /tmp — never keep pipeline code in /tmp again; everything goes in `py_files/` (force-add while gitignored) the moment it works.
 - [ ] Validate explicit beam-stop masks on real geometries.
 - [ ] Stress-test automatic beam-stop inference; prefer false negatives over falsely masking observable reciprocal space.
 - [ ] Check the effect of strong diffuse scattering, Kikuchi features, detector hot pixels and saturated spots.
@@ -94,7 +96,7 @@ Design invariants:
 
 Validation / refinement:
 
-- [ ] Run the new synthetic zone-axis tests locally.
+- [x] Run the new synthetic zone-axis tests locally. (7 tests pass)
 - [ ] Verify the single cubic `[001]` test.
 - [ ] Verify simultaneous indexing of two phases in one peak set.
 - [ ] Verify simultaneous indexing of two orientations of the same phase.
@@ -130,7 +132,7 @@ Design invariants:
 
 Validation / refinement:
 
-- [ ] Run `tests/test_powder.py` locally with the real dependency stack.
+- [x] Run `tests/test_powder.py` locally with the real dependency stack. (23 tests pass)
 - [ ] Execute `notebooks/debug_powder.ipynb` on the synthetic path.
 - [ ] Validate center recovery on real powder DPs with visible beam, saturated beam, and beam stop.
 - [ ] Benchmark center-search runtime on 1k/2k/4k detector frames.
@@ -205,17 +207,30 @@ Validation / refinement:
 ## Interface and packaging
 
 - [ ] Stabilize a small Python API around `resolve_crystal_structure(...)` / `resolve_formula(...)`.
-- [ ] Keep the core resolver independent from AgenTEM-specific classes.
-- [ ] Keep `detect_reciprocal_peaks`, `index_zone_axes`, `detect_powder_rings`, and `index_powder_pattern` independently usable rather than hiding them behind the resolver API.
-- [x] Add an end-to-end debug notebook covering database search, peak finding/calibration, and indexing.
-- [x] Add a separate powder debug notebook rather than overloading the single-crystal workflow.
+- [x] Keep the core resolver independent from AgenTEM-specific classes.
+- [x] Keep `detect_reciprocal_peaks`, `index_zone_axes`, `detect_powder_rings`, and `index_powder_pattern` independently usable rather than hiding them behind the resolver API.
+- [x] Add an end-to-end debug notebook covering database search, peak finding/calibration, and indexing. (`debug_pipeline.ipynb` exists)
+- [x] Add a separate powder debug notebook rather than overloading the single-crystal workflow. (`debug_powder.ipynb` exists)
 - [ ] Improve CLI diagnostics for provider failures and candidate-reduction stages.
 - [ ] Add small focused examples only if they add value beyond the debug notebooks.
 - [ ] Add CI once the live dependency/API behavior is stable.
+- [x] Move `temperature_series.py` out of the package to `scripts/` (local-only); re-home the generic `fit_local_peak` in `tools/profile_fitting.py`.
+- [x] Promote to the public `tools` API: `predict_reflections`/`PredictedReflection`, `radial_profile`/`RadialProfile`, and standalone `refine_center`/`CenterRefinementResult` (ring-agreement subpixel refinement won the synthetic benchmark over the Nelder-Mead sharpness polish; the latter stays private).
+- [x] Add `tools/profile_fitting`: `fit_local_peak`, `fit_multi_voigt` (+`find_peak_seeds`, `aicc_without_peak`, `voigt_fwhm`).
+- [x] Add element-based OPTIMADE search: `elements_filter`, `OptimadeSearch.search_elements`, `CrystalStructureResolver.resolve_elements`.
+- [x] Export `powder_mixture` (`fit_powder_mixture`, `xrd_mass_profile`, `PowderMixtureFit`) in `tools/__init__.py`.
+- [x] Decided: do NOT promote series-level window integration into the package. The pipeline's `integrate_window` operated on a normalized ROI heatmap across a temperature series — a compound, series-level operation. Package stays single-image/single-profile; agents are told (README) to loop frames themselves: `load_2d_image` → `refine_center`/`radial_profile` → per-frame normalize → windowed integration around centers fitted with `fit_local_peak`/`fit_multi_voigt`.
+- [x] Export `load_2d_image` / `LoadedImage` from the top-level package API (`from crystal_resolver import load_2d_image`); image readers stay lazy in the `notebook` extra.
+- [x] Ship a `py.typed` marker (PEP 561); verified present in the built wheel (`hatchling build -t wheel` → `crystal_resolver/py.typed`).
+- [x] Add `uv.lock` (198 packages resolved, pinned with hashes) for reproducible agent installs; regenerate with `uv lock` after changing `pyproject.toml` ranges.
 
 ## Later integration
 
 - [ ] Define the compact semantic projection suitable for an LLM/Objective agent.
+- [ ] Add JSON projections (`to_dict()` / `to_json()`) on the tool result dataclasses (`PeakDetectionResult`, `PowderRingDetectionResult`, `ZoneAxisIndexingResult`, `PowderIndexingResult`), omitting raw arrays such as `beam_stop_mask`.
+- [ ] Build the agent-facing capability manifest following `docs/agentem-capability-registry-compatibility.md`: internal contract-style manifest plus a minimal flat native-tool JSON Schema (no MCP transport; the doc defers it), built on top of the semantic projection. Register the analysis tools (`resolve_formula`/`resolve_elements`, `detect_reciprocal_peaks`, `index_zone_axes`, `detect_powder_rings`, `index_powder_pattern`) and the promoted helpers (`radial_profile`, `refine_center`, `predict_reflections`, `fit_local_peak`, `fit_multi_voigt`).
+- [ ] Characterize per-capability side effects per the doc's policy (OPTIMADE search has network/cache effects; image tools are pure) instead of claiming every tool is side-effect-free.
+- [ ] Decide explicitly whether a thin high-level `analyze_pattern()` orchestrator (load → detect → index → resolve) is wanted, given the no-monolithic-suite invariant; if yes, keep it a pure composition of the independent tools.
 - [ ] Integrate with AgenTEM only after the standalone resolver and crystallography tools are validated.
 - [ ] In AgenTEM, treat retrieved structures as **external scientific context**, not experimental evidence.
 - [ ] Keep unrestricted literature/web search out of this resolver unless a separate, explicit future requirement justifies it.

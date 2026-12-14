@@ -155,7 +155,14 @@ class _Phase:
 
 
 @dataclass(slots=True, frozen=True)
-class _PredictedRing:
+class PredictedReflection:
+    """One predicted powder reflection of a structure.
+
+    ``q`` is in Å⁻¹, ``hkls`` lists the contributing Miller indices, and ``intensity``
+    is the approximate XRD-prior relative intensity (not a dynamical electron-
+    diffraction calculation).
+    """
+
     q: float
     hkls: tuple[tuple[int, int, int], ...]
     intensity: float = 1.0
@@ -895,6 +902,193 @@ def detect_powder_rings(
     )
 
 
+@dataclass(slots=True)
+class RadialProfile:
+    """Radially integrated profile of one diffraction/TEM image.
+
+    ``coordinate_px`` is always present; ``coordinate_q`` (Å⁻¹) is present only when
+    ``pixel_size`` was supplied to :func:`radial_profile`.
+    """
+
+    image_kind: str
+    center_xy: tuple[float, float]
+    pixel_size_xy: tuple[float, float] | None
+    reciprocal_step_xy: tuple[float, float] | None
+    radial_bin_px: float
+    coordinate_px: np.ndarray
+    coordinate_q: np.ndarray | None
+    profile: np.ndarray
+    counts: np.ndarray
+
+
+def radial_profile(
+    image: np.ndarray,
+    center_xy: tuple[float, float] | None = None,
+    *,
+    image_kind: str = "DP",
+    pixel_size: float | tuple[float, float] | None = None,
+    mask: np.ndarray | None = None,
+    radial_bin_px: float = 1.0,
+) -> RadialProfile:
+    """Radially integrate one TEM or DP image around ``center_xy``.
+
+    ``TEM`` inputs are Fourier transformed internally (mean removal, Hann window,
+    exact FFT origin); ``DP`` inputs are used directly and default to the image center.
+    ``pixel_size`` is real-space sampling in Å/pixel for TEM and reciprocal sampling in
+    Å⁻¹/pixel for DP, scalar or ``(x, y)``. Masked pixels (beam stop, detector defects)
+    are excluded from binning. Unlike :func:`detect_powder_rings`, this never searches
+    for the center: pass ``center_xy`` explicitly when it matters.
+    """
+    data = _validate_image(image)
+    kind = image_kind.upper()
+    analysis, default_center, _ = _prepare_image(data, kind)
+    if center_xy is None:
+        center = default_center
+    else:
+        center = (float(center_xy[0]), float(center_xy[1]))
+    if not (np.isfinite(center[0]) and np.isfinite(center[1])):
+        raise ValueError("center_xy must be finite")
+    if not np.isfinite(radial_bin_px) or radial_bin_px <= 0:
+        raise ValueError("radial_bin_px must be finite and positive")
+    pixel_size_xy = _normalize_pixel_size(pixel_size)
+    steps = _reciprocal_steps(kind, data.shape, pixel_size_xy)
+    effective_mask: np.ndarray | None = None
+    if mask is not None:
+        effective_mask = np.asarray(mask, dtype=bool)
+        if effective_mask.shape != analysis.shape:
+            raise ValueError("mask must have the same shape as the analyzed image")
+    coordinate, profile, counts, effective_step = _radial_mean_profile(
+        analysis,
+        center,
+        mask=effective_mask,
+        reciprocal_step_xy=steps,
+        radial_bin_px=radial_bin_px,
+    )
+    return RadialProfile(
+        image_kind=kind,
+        center_xy=center,
+        pixel_size_xy=pixel_size_xy,
+        reciprocal_step_xy=steps,
+        radial_bin_px=radial_bin_px,
+        coordinate_px=coordinate / effective_step,
+        coordinate_q=coordinate if steps is not None else None,
+        profile=profile,
+        counts=counts,
+    )
+
+
+def _polish_center_sharpness(
+    image: np.ndarray,
+    seed: tuple[float, float],
+    *,
+    mask: np.ndarray | None,
+    reciprocal_step_xy: tuple[float, float] | None,
+    config: PowderRingDetectionConfig,
+    stride: int = 2,
+    maxiter: int = 80,
+) -> tuple[float, float]:
+    """Continuous Nelder-Mead polish of the radial-sharpness objective.
+
+    Removes the quantization of the grid search by refining the same sharpness
+    objective continuously on a lightly downsampled image, bounded to +/-3 px
+    (downsampled units) around the seed.
+    """
+    sigma = max(0.5, 0.4 * stride)
+    if mask is None:
+        work = ndimage.gaussian_filter(image, sigma=sigma)[::stride, ::stride]
+        work_mask = None
+    else:
+        weights = ndimage.gaussian_filter((~mask).astype(float), sigma=sigma)
+        sums = ndimage.gaussian_filter(np.where(mask, 0.0, image), sigma=sigma)
+        work = np.divide(sums, weights, out=np.zeros_like(sums), where=weights > 0)
+        work = work[::stride, ::stride]
+        work_mask = mask[::stride, ::stride] | (weights[::stride, ::stride] < 0.5)
+    work_steps = (
+        tuple(value * stride for value in reciprocal_step_xy)
+        if reciprocal_step_xy is not None
+        else None
+    )
+    x0 = np.array([seed[0] / stride, seed[1] / stride])
+
+    def sharp(c: np.ndarray) -> float:
+        coordinate, profile, counts, step = _radial_mean_profile(
+            work,
+            (float(c[0]), float(c[1])),
+            mask=work_mask,
+            reciprocal_step_xy=work_steps,
+            radial_bin_px=config.radial_bin_px,
+        )
+        selected = (coordinate >= config.min_radius_px * step) & (counts > 0)
+        return _profile_sharpness(profile[selected], config)
+
+    def negate(p: np.ndarray) -> float:
+        if abs(p[0] - x0[0]) > 3 or abs(p[1] - x0[1]) > 3:
+            return 1e9
+        return -sharp(p)
+
+    result = optimize.minimize(
+        negate, x0, method="Nelder-Mead", options={"maxiter": maxiter, "xatol": 1e-4, "fatol": 1e-7}
+    )
+    return (float(result.x[0]) * stride, float(result.x[1]) * stride)
+
+
+@dataclass(slots=True)
+class CenterRefinementResult:
+    """Output of :func:`refine_center`."""
+
+    image_kind: str
+    center_xy: tuple[float, float]
+    center_source: str
+    refinement: PowderCenterRefinement | None
+
+
+def refine_center(
+    image: np.ndarray,
+    seed_xy: tuple[float, float] | None = None,
+    *,
+    image_kind: str = "DP",
+    pixel_size: float | tuple[float, float] | None = None,
+    mask: np.ndarray | None = None,
+    config: PowderRingDetectionConfig | None = None,
+) -> CenterRefinementResult:
+    """Locate and subpixel-refine the diffraction center of one image.
+
+    ``TEM`` inputs return the exact FFT origin. ``DP`` inputs use ``seed_xy`` when
+    given, otherwise a bounded coarse sharpness search; the seed is then refined at
+    native pixel resolution by the ring-agreement method (see ``refinement`` for the
+    audit: up to ``center_refine_rings`` strong rings are optimized independently and
+    must agree within ``center_ring_agreement_px``).
+    """
+    data = _validate_image(image)
+    kind = image_kind.upper()
+    analysis, default_center, center_source = _prepare_image(data, kind)
+    config = config or PowderRingDetectionConfig()
+    pixel_size_xy = _normalize_pixel_size(pixel_size)
+    steps = _reciprocal_steps(kind, data.shape, pixel_size_xy)
+    effective_mask: np.ndarray | None = None
+    if mask is not None:
+        effective_mask = np.asarray(mask, dtype=bool)
+        if effective_mask.shape != analysis.shape:
+            raise ValueError("mask must have the same shape as the analyzed image")
+    if kind == "TEM":
+        return CenterRefinementResult(kind, default_center, "fft_origin", None)
+    clipped = _winsorize(analysis, effective_mask)
+    if seed_xy is not None:
+        center = (float(seed_xy[0]), float(seed_xy[1]))
+        center_source = "provided"
+    else:
+        center = _search_dp_center(
+            clipped, default_center, mask=effective_mask, reciprocal_step_xy=steps, config=config
+        )
+        center_source = "radial_sharpness"
+    center, refinement = _refine_dp_center(
+        clipped, center, mask=effective_mask, reciprocal_step_xy=steps, config=config
+    )
+    return CenterRefinementResult(
+        kind, (float(center[0]), float(center[1])), center_source, refinement
+    )
+
+
 def _families_to_phases(
     phases: StructureFamily | Structure | Sequence[StructureFamily | Structure],
 ) -> list[_Phase]:
@@ -934,9 +1128,16 @@ def _families_to_phases(
     return normalized
 
 
-def _predicted_powder_rings(structure: Structure, q_max: float) -> list[_PredictedRing]:
-    # XRD intensities provide an approximate powder-pattern prior, including multiplicity.
-    # They are not a dynamical electron-diffraction calculation.
+def predict_reflections(structure: Structure, q_max: float) -> list[PredictedReflection]:
+    """Predict allowed powder reflections of a structure up to ``q_max`` (Å⁻¹).
+
+    XRD intensities provide an approximate powder-pattern prior, including multiplicity.
+    They are not a dynamical electron-diffraction calculation. Results are sorted by q.
+    """
+    if not isinstance(structure, Structure):
+        raise TypeError("structure must be a pymatgen Structure")
+    if not np.isfinite(q_max) or q_max <= 0:
+        raise ValueError("q_max must be finite and positive")
     reciprocal_points = structure.lattice.reciprocal_lattice_crystallographic.get_points_in_sphere(
         [[0, 0, 0]], [0, 0, 0], q_max
     )
@@ -952,15 +1153,20 @@ def _predicted_powder_rings(structure: Structure, q_max: float) -> list[_Predict
         scaled=False,
         two_theta_range=(0.0, two_theta_max),
     )
-    predicted: list[_PredictedRing] = []
+    predicted: list[PredictedReflection] = []
     for d, entries, intensity in zip(pattern.d_hkls, pattern.hkls, pattern.y, strict=True):
         q = 1.0 / float(d)
         if q > q_max + 1e-12:
             continue
         hkls = tuple(tuple(int(value) for value in entry["hkl"]) for entry in entries)
-        predicted.append(_PredictedRing(q=q, hkls=hkls, intensity=float(intensity)))
+        predicted.append(PredictedReflection(q=q, hkls=hkls, intensity=float(intensity)))
     predicted.sort(key=lambda item: item.q)
     return predicted
+
+
+# Backward-compatible aliases for the former private names.
+_PredictedRing = PredictedReflection
+_predicted_powder_rings = predict_reflections
 
 
 def _q_tolerance(q: float, config: PowderIndexingConfig) -> float:
@@ -969,7 +1175,7 @@ def _q_tolerance(q: float, config: PowderIndexingConfig) -> float:
 
 def _profile_similarity(
     observed: list[PowderRing],
-    predicted: list[_PredictedRing],
+    predicted: list[PredictedReflection],
     q_range: tuple[float, float],
     sigma: float,
     *,
@@ -1021,7 +1227,7 @@ def _match_phase(
         min(float(r.q) - _q_tolerance(float(r.q), config) for r in observed),
         max(float(r.q) + _q_tolerance(float(r.q), config) for r in observed),
     )
-    predicted = [r for r in _predicted_powder_rings(phase.structure, hi) if lo <= r.q <= hi]
+    predicted = [r for r in predict_reflections(phase.structure, hi) if lo <= r.q <= hi]
     if not predicted:
         return None
     candidates: list[tuple[float, float, int, int]] = []

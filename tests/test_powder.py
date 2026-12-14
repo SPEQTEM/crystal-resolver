@@ -315,12 +315,12 @@ def test_fractional_background_is_broad_without_changing_center_search():
 def test_intensity_score_penalizes_missing_strong_lines_and_dense_patterns(monkeypatch):
     from crystal_resolver.tools import powder
 
-    correct = [powder._PredictedRing(q, (), 1.0) for q in (0.25, 0.35, 0.45)]
-    missing_strong = [*correct, powder._PredictedRing(0.40, (), 50.0)]
-    dense = [powder._PredictedRing(float(q), (), 1.0) for q in np.arange(0.2, 0.5, 0.002)]
+    correct = [powder.PredictedReflection(q, (), 1.0) for q in (0.25, 0.35, 0.45)]
+    missing_strong = [*correct, powder.PredictedReflection(0.40, (), 50.0)]
+    dense = [powder.PredictedReflection(float(q), (), 1.0) for q in np.arange(0.2, 0.5, 0.002)]
     patterns = {4: correct, 5: missing_strong, 6: dense}
     monkeypatch.setattr(
-        powder, "_predicted_powder_rings", lambda s, q: patterns[round(s.lattice.a)]
+        powder, "predict_reflections", lambda s, q: patterns[round(s.lattice.a)]
     )
     result = index_powder_pattern(
         _ring_result([0.25, 0.35, 0.45]),
@@ -346,14 +346,14 @@ def test_intensity_score_distinguishes_equal_positions_and_is_scale_invariant(mo
 
         observed.rings[observed.rings.index(r)] = replace(r, prominence=weight)
     patterns = {
-        4: [powder._PredictedRing(q, (), w) for q, w in zip(q_values, [1, 10, 1], strict=True)],
-        5: [powder._PredictedRing(q, (), w) for q, w in zip(q_values, [10, 1, 10], strict=True)],
+        4: [powder.PredictedReflection(q, (), w) for q, w in zip(q_values, [1, 10, 1], strict=True)],
+        5: [powder.PredictedReflection(q, (), w) for q, w in zip(q_values, [10, 1, 10], strict=True)],
         6: [
-            powder._PredictedRing(q, (), w) for q, w in zip(q_values, [100, 1000, 100], strict=True)
+            powder.PredictedReflection(q, (), w) for q, w in zip(q_values, [100, 1000, 100], strict=True)
         ],
     }
     monkeypatch.setattr(
-        powder, "_predicted_powder_rings", lambda s, q: patterns[round(s.lattice.a)]
+        powder, "predict_reflections", lambda s, q: patterns[round(s.lattice.a)]
     )
     result = index_powder_pattern(
         observed,
@@ -369,13 +369,13 @@ def test_intensity_score_distinguishes_equal_positions_and_is_scale_invariant(mo
 def test_strong_missing_line_is_scored_across_full_explicit_measured_interval(monkeypatch):
     from crystal_resolver.tools import powder
 
-    correct = [powder._PredictedRing(q, (), 1.0) for q in (0.25, 0.35, 0.45)]
+    correct = [powder.PredictedReflection(q, (), 1.0) for q in (0.25, 0.35, 0.45)]
     monkeypatch.setattr(
         powder,
-        "_predicted_powder_rings",
+        "predict_reflections",
         lambda s, q: [
             *correct,
-            powder._PredictedRing(0.65, (), 20.0),
+            powder.PredictedReflection(0.65, (), 20.0),
         ],
     )
     result = index_powder_pattern(

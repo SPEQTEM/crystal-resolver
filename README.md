@@ -9,6 +9,9 @@ The project started as a provenance-preserving crystal-structure resolver and no
 3. **Phase / zone-axis indexing** — compare calibrated reciprocal vectors against one or more candidate structural families and return one or more geometric phase/orientation hypotheses.
 4. **Powder-ring detection** — center and radially integrate fine-powder diffraction/FFT images where individual reciprocal-space spots are not resolved.
 5. **Powder phase indexing** — match calibrated ring positions against one or more candidate structural families, including multi-phase mixtures.
+6. **1-D profile fitting** — Gaussian/Voigt line fits with polynomial background on extracted radial profiles (`crystal_resolver.tools.profile_fitting`).
+
+Shared helpers support these workflows: `refine_center` (subpixel diffraction-center refinement), `radial_profile` (radial integration of one image), `predict_reflections` (allowed reflections of a structure), `polygon_mask` / `mask_to_polygon` (rasterize a known stop geometry to a boolean mask, or estimate polygon vertices of a mask's outer contour via marching squares + Douglas–Peucker, preserving concave outlines), `estimate_beam_stop_mask` (threshold-based beam-stop shadow estimate from one frame), and element-based structure search (`elements_filter`, `OptimadeSearch.search_elements`, `CrystalStructureResolver.resolve_elements`).
 
 The tools can be used independently. They are not intended to become a monolithic diffraction-analysis suite.
 
@@ -46,6 +49,15 @@ result = resolver.resolve_formula("Na4Fe3(PO4)2(P2O7)")
 print(len(result.raw_records))
 print(len(result.canonical_candidates))
 print(len(result.families))
+```
+
+Element-based search (structures containing exactly the given elements, without assuming a formula):
+
+```python
+from crystal_resolver import CrystalStructureResolver, elements_filter
+
+result = CrystalStructureResolver().resolve_elements(("Nb", "O"))
+print(elements_filter(["Nb", "O"]))  # elements HAS ALL "Nb", "O" AND nelements = 2
 ```
 
 ## Reciprocal-space peak detection
@@ -104,6 +116,20 @@ for ring in rings.rings:
     print(ring.q, ring.d_angstrom, ring.angular_coverage)
 ```
 
+If you need the center or the raw radial profile without full ring detection, use the standalone helpers:
+
+```python
+from crystal_resolver.tools import radial_profile, refine_center
+
+center = refine_center(image, image_kind="DP", pixel_size=0.005, mask=beam_stop_mask)
+profile = radial_profile(
+    image, center.center_xy, image_kind="DP", pixel_size=0.005, mask=beam_stop_mask
+)
+# profile.coordinate_px / profile.coordinate_q (Å⁻¹ when calibrated), profile.profile, profile.counts
+```
+
+`refine_center` runs the bounded coarse search plus the native-pixel ring-agreement subpixel refinement (audit in `center.refinement`); `radial_profile` never searches for the center. `predict_reflections(structure, q_max)` lists the allowed powder reflections `(q, hkls, intensity)` of a pymatgen structure.
+
 The powder detector does not call the spot detector. In DP mode it first searches a downsampled image for a sharp radial profile, then refines the center at native pixel resolution using up to three strong, separated rings. Ring selection excludes `min_radius_px`, requires angular support, and stays fixed during refinement. Each ring contributes sharpness relative to its value at the initial estimate, so one bright ring does not dominate. Independent ring centers must agree within `center_ring_agreement_px` (default 2 original pixels); a consistent pair can reject a third outlier. The final center must preserve each accepted ring’s sharpness within a 1% numerical tolerance. With fewer than two agreeing rings, the initial estimate is retained. A supplied mask marks inaccessible pixels such as the beam stop, and normalized convolution prevents masked values leaking into the downsampled image.
 
 `result.center_refinement` reports the initial estimate, selected ring radii, independently fitted centers, agreement indices, per-ring sharpness ratios, and status (`accepted`, `accepted_subset`, `insufficient_rings`, `rings_disagree`, or `disabled`). The refinement is configured through `center_refine_rings` (default 3; 0 disables it) and `center_refine_radius_px` (optional local search extent). Manual `center_xy=(x, y)` bypasses automatic centering; TEM inputs retain the exact FFT origin. Synthetic validation does not establish accuracy on a particular experimental pattern.
@@ -134,7 +160,35 @@ For a background scale tied to measured peak widths, `PowderRingDetectionConfig(
 
 Center estimation retains its existing smoothing and search settings. Noise estimation retains the local high-pass scale so the broad residual baseline does not suppress weak peaks.
 
+## Profile fitting
+
+For line-shape work on an extracted 1-D radial profile (q or d axis):
+
+```python
+from crystal_resolver.tools import find_peak_seeds, fit_multi_voigt, fit_local_peak
+
+seeds = find_peak_seeds(profile.coordinate_q, profile.profile)
+fit = fit_multi_voigt(profile.coordinate_q, profile.profile, seeds, background_order=2)
+for peak in fit.peaks:
+    print(peak.center_q, peak.height, peak.fwhm_q, peak.area)
+
+single = fit_local_peak(profile.coordinate_q, profile.profile, target_q=0.31, half_window_q=0.012)
+```
+
+`fit_multi_voigt` fits multiple Voigt peaks plus a polynomial background with bounded
+parameters and returns a `MultiVoigtFit` (per-peak `VoigtPeak`, background, residual,
+RSS, AICc); `aicc_without_peak(q, y, fit, i)` refits without one peak for model
+selection. `fit_local_peak` fits one Gaussian plus a local linear baseline around a
+target and flags bound-limited results. Areas are normalized line measurements, not
+phase fractions.
+
 ## Element-based phase and transition workflow
+
+The folders `py_files/`, `scripts/`, `nbk_ignored/`, `results/` and `dist/` are local-only (gitignored): they hold the experiment-specific pipelines and notebooks and are not part of the installed package. In particular, the temperature-series helpers (`discover_temperature_series`, transition fitting) live in `scripts/temperature_series.py` locally and are not shipped; `fit_local_peak` is the package-side generic line fit in `crystal_resolver.tools.profile_fitting`.
+
+**Pattern for analyzing a folder/series (e.g. a temperature ramp) with an agent or script:** the package intentionally works on one image at a time. Loop over the files yourself — `load_2d_image(path)` → `refine_center(img)` → `radial_profile(img, center)` → per-frame normalize the profile → integrate windows around centers fitted with `fit_local_peak`/`fit_multi_voigt` (a plain windowed `np.trapezoid` is enough) → collect per-frame values. Series-level decisions (ROI choice, normalization policy, transition fitting) stay with the caller; only the single-image steps are package functions. A complete worked example of this pattern is the temperature-series pipeline documented in `py_files/ANALYSIS_PIPELINE.md` (shared with the repository before publication).
+
+**Static detector geometry (e.g. beam stop) in a series:** estimate it once and reuse it. From the first frame, `stop_mask = estimate_beam_stop_mask(img, center_xy, dilation_px=2)` (or build it from a known vertex list), then `vertices = mask_to_polygon(stop_mask)` and `beam_stop_mask = polygon_mask(vertices, image.shape, margin_px=...)` **once**; pass the same boolean array as `mask=` to `refine_center`/`radial_profile`/`detect_powder_rings` for every frame. On a 2048×2048 frame the one-time cost is ~0.5 s (`estimate_beam_stop_mask` + `mask_to_polygon` + `polygon_mask` with a 15 px margin, scanline fill), while reusing a stored mask is free — do not re-estimate the polygon per frame.
 
 Two standalone scripts in [`py_files/`](py_files/) implement a reviewable, non-agent workflow:
 
@@ -201,6 +255,10 @@ jupyter lab notebooks/debug_pipeline.ipynb
 jupyter lab notebooks/debug_powder.ipynb
 ```
 
+Reproducible environment for autonomous agents: `uv.lock` pins the exact resolved versions (with hashes) of every dependency and extra — use `uv sync` (or `uv pip install -r` from the lock) instead of resolving the version ranges in `pyproject.toml` on each fresh install. Regenerate it with `uv lock` whenever `pyproject.toml` changes.
+
+The package ships a PEP 561 `py.typed` marker, so type checkers and agent tooling consume the inline annotations. `load_2d_image`/`LoadedImage` are re-exported from the top level (`from crystal_resolver import load_2d_image`); the image readers themselves stay in the optional `notebook` extra and are imported lazily.
+
 ## Debug notebooks
 
 `notebooks/debug_pipeline.ipynb` exposes the discrete-spot/single-crystal chain:
@@ -217,7 +275,7 @@ formula → structural families → powder TEM/DP → radial profile/rings → p
 
 Both notebooks can generate synthetic input from a resolved structural family before real microscope data are introduced. They also load EMD images through RosettaSciIO, included in the `notebook` extra, and can use the stored image calibration. Multiple signals or frames require an explicit selection.
 
-`load_2d_image` also reads enriched Thermo Fisher TIFFs using the open XML header and `tifffile` (included in the `notebook` extra). It preserves the acquisition time and exposure and converts reciprocal-metre pixel sizes to Å⁻¹/pixel. Plain TIFFs are not assigned a guessed microscopy calibration.
+`load_2d_image` (top-level export) also reads enriched Thermo Fisher TIFFs using the open XML header and `tifffile` (included in the `notebook` extra). It preserves the acquisition time and exposure and converts reciprocal-metre pixel sizes to Å⁻¹/pixel. Plain TIFFs are not assigned a guessed microscopy calibration.
 
 `notebooks/index_niobium_oxide_emd.ipynb` loads the Ceta niobium oxide diffraction image, displays its calibration and beam-stop mask, detects powder rings, and searches COD and Materials Project for binary Nb–O structures without assuming a formula. It compares intensity-aware phase matches, exposes competing candidates and predicted-line density, and saves reports under `results/niobium_oxide_emd/`. Database responses are cached under `.cache/niobium_oxide_emd/`; set `REFRESH_DATABASE=True` to fetch them again. Ring-position matches are tentative and do not establish a unique phase.
 

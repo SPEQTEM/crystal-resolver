@@ -9,7 +9,7 @@ import numpy as np
 from pymatgen.core import Structure
 from scipy.optimize import nnls
 
-from .powder import _predicted_powder_rings, _PredictedRing
+from .powder import PredictedReflection, predict_reflections
 
 
 @dataclass(slots=True)
@@ -30,7 +30,7 @@ def xrd_mass_profile(
     sigma_q: float,
     *,
     q_scale: float = 1.0,
-    reflections: Sequence[_PredictedRing] | None = None,
+    reflections: Sequence[PredictedReflection] | None = None,
 ) -> np.ndarray:
     """Approximate XRD-prior profile per mass, with unit-area Gaussian peaks.
 
@@ -49,7 +49,7 @@ def xrd_mass_profile(
         raise ValueError("sigma_q and q_scale must be finite and positive")
     # Margin prevents losing the tails of peaks just outside the fitted interval.
     q_max = (q[-1] + 6 * sigma_q) / q_scale
-    lines = _predicted_powder_rings(structure, q_max) if reflections is None else reflections
+    lines = predict_reflections(structure, q_max) if reflections is None else reflections
     profile = np.zeros_like(q)
     cell_mass = float(structure.composition.weight)
     normalization = cell_mass * structure.volume * sigma_q * np.sqrt(2 * np.pi)
