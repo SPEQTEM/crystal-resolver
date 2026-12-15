@@ -62,6 +62,10 @@ def elements_filter(elements: Sequence[str]) -> str:
     return f"elements HAS ALL {quoted} AND nelements = {len(cleaned)}"
 
 
+def _is_cod_url(base_url: str) -> bool:
+    return "crystallography.net/cod" in base_url.lower()
+
+
 def _provider_name(base_url: str) -> str:
     lowered = base_url.lower()
     if "crystallography.net/cod" in lowered:
@@ -154,16 +158,49 @@ class OptimadeSearch:
     max_results_per_provider: int = 250
     silent: bool = True
     elements_fallback: bool = True
+    database_urls: tuple[str, ...] | None = None
+    http_timeout: float | None = None
+    max_attempts: int | None = None
+    request_origin: bool = False
     # Filled by each search: providers that answered with an error, and providers reached
     # only through the elements fallback.
     provider_errors: dict[str, str] = field(default_factory=dict, init=False, repr=False)
     provider_notes: list[str] = field(default_factory=list, init=False, repr=False)
+    provider_reports: dict[str, dict[str, Any]] = field(default_factory=dict, init=False, repr=False)
 
     def _get(self, client, filter_string: str, response_fields: list[str]) -> list[CandidateRecord]:
+        fields = list(response_fields)
+        request_origin = self.request_origin and not any(f.startswith("_cod_") for f in fields)
+        if request_origin:
+            fields.append("optimization_type")
         result = client.get(
-            filter=filter_string, endpoint="structures", response_fields=response_fields
+            filter=filter_string, endpoint="structures", response_fields=fields
         )
+        payloads = result.get("structures", {}).get(filter_string, {})
+        for url, error in _errors_from_client_result(result, filter_string).items():
+            if request_origin and not payloads[url].get("data") and (
+                "optimization_type" in error.lower() or "response_fields" in error.lower()
+            ):
+                retry = self._client(base_urls=[url]).get(
+                    filter=filter_string, endpoint="structures", response_fields=response_fields
+                )
+                replacement = retry.get("structures", {}).get(filter_string, {}).get(url)
+                if replacement is not None:
+                    payloads[url] = replacement
+                    self.provider_notes.append(f"{url}: retried without optimization_type")
         self.provider_errors.update(_errors_from_client_result(result, filter_string))
+        for url, payload in payloads.items():
+            n = len(payload.get("data") or [])
+            meta = payload.get("meta") or {}
+            more = bool((payload.get("links") or {}).get("next") or meta.get("more_data_available"))
+            limit = self.max_results_per_provider
+            self.provider_reports[url] = {
+                "retrieved": n,
+                "limit": limit,
+                "possibly_truncated": more or bool(limit > 0 and n >= limit),
+                "error": self.provider_errors.get(url),
+                "filter": filter_string,
+            }
         return _records_from_client_result(result, filter_string)
 
     def _client(self, *, base_urls: list[str] | None = None):
@@ -172,6 +209,10 @@ class OptimadeSearch:
             "max_results_per_provider": self.max_results_per_provider,
             "silent": self.silent,
         }
+        if self.http_timeout is not None:
+            kwargs["http_timeout"] = self.http_timeout
+        if self.max_attempts is not None:
+            kwargs["max_attempts"] = self.max_attempts
         if base_urls is not None:
             kwargs["base_urls"] = base_urls
         else:
@@ -189,7 +230,14 @@ class OptimadeSearch:
         records: list[CandidateRecord] = []
         self.provider_errors.clear()
         self.provider_notes.clear()
-        if self.include_providers is None or any(
+        self.provider_reports.clear()
+        if self.database_urls is not None:
+            non_cod_urls = [url for url in self.database_urls if not _is_cod_url(url)]
+            if non_cod_urls:
+                records = self._get(
+                    self._client(base_urls=non_cod_urls), filter_string, list(COMMON_STRUCTURE_FIELDS)
+                )
+        elif self.include_providers is None or any(
             provider != "cod" for provider in self.include_providers
         ):
             records = self._get(self._client(), filter_string, list(COMMON_STRUCTURE_FIELDS))
@@ -198,6 +246,8 @@ class OptimadeSearch:
             (self.include_providers is None or "cod" in self.include_providers)
             and "cod" not in (self.exclude_providers or ())
         )
+        if self.database_urls is not None:
+            include_cod = any(_is_cod_url(url) for url in self.database_urls)
         if not include_cod:
             return records
 
@@ -251,6 +301,9 @@ class OptimadeSearch:
                 r for r in records if _same_reduced_formula(r.attributes, normalized_formula)
             ]
             found.extend(matching)
+            if url in self.provider_reports:
+                self.provider_reports[url]["matched_formula"] = len(matching)
+                self.provider_reports[url]["fallback"] = True
             self.provider_notes.append(
                 f"{_provider_name(url)}: {len(matching)} record(s) found with the elements filter "
                 "(the formula filter failed)"
@@ -269,9 +322,14 @@ class OptimadeSearch:
 
     def fetch_cod_by_id(self, structure_id: str) -> CandidateRecord | None:
         filter_string = f'id = "{structure_id}"'
-        records = self._get(
-            self._client(base_urls=[COD_BASE_URL]),
-            filter_string,
-            [*COMMON_STRUCTURE_FIELDS, *COD_FIELDS],
-        )
-        return records[0] if records else None
+        # Redirect lookups must not overwrite the original search statistics.
+        reports, errors = self.provider_reports.copy(), self.provider_errors.copy()
+        try:
+            records = self._get(
+                self._client(base_urls=[COD_BASE_URL]), filter_string,
+                [*COMMON_STRUCTURE_FIELDS, *COD_FIELDS],
+            )
+            return records[0] if records else None
+        finally:
+            self.provider_reports = reports
+            self.provider_errors = errors
