@@ -41,7 +41,7 @@ def discover_databases() -> dict:
             return [], str(exc)
 
     providers = get_providers()
-    errors = {}
+    errors = {} if providers else {"registry": "No providers returned by registry discovery"}
     databases = {"cod": Database("cod", "Crystallography Open Database", "cod", COD_BASE_URL)}
     with ThreadPoolExecutor(max_workers=8) as executor:
         for provider, (items, error) in zip(providers, executor.map(children, providers)):
@@ -172,6 +172,7 @@ def catalog_summary(result: ResolutionResult) -> dict:
         "raw_count": len(result.raw_records),
         "canonical_count": len(result.canonical_candidates),
         "family_count": len(families),
+        "provider_sources": sorted({m["provider"] for f in families for m in f["members"]}),
         "families": families,
         "dropped": [{"key": r.key, "reason": reason} for r, reason in result.dropped_records],
         "provider_errors": result.provider_errors,
