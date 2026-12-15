@@ -242,6 +242,7 @@ def export_record(candidate: CanonicalCandidate, *, query: str, filter_string: s
         "record": inspect_candidate(candidate),
         "geometry": _geometry(candidate),
         "resource": candidate.record.resource,
+        "collapsed_resources": [r.resource for r in candidate.collapsed_records],
         "query": query,
         "filter": filter_string,
     }
