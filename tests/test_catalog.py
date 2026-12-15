@@ -1,7 +1,7 @@
 """Catalogue tests use fixed OPTIMADE records, not live database services."""
 
 from crystal_resolver.catalog import (
-    Database, catalog_summary, export_candidate, record_origin, resolve_catalog,
+    Database, catalog_summary, export_candidate, filter_catalog, record_origin, resolve_catalog,
 )
 from crystal_resolver.models import CandidateRecord, CanonicalCandidate, ResolutionResult, StructureFamily
 from crystal_resolver.search import COD_BASE_URL, OptimadeSearch
@@ -84,3 +84,19 @@ def test_explicit_databases_and_truncated_search(monkeypatch):
     assert summary["partial"]
     assert summary["database_reports"][0]["possibly_truncated"]
     assert summary["database_reports"][0]["retrieved"] == 1
+
+
+def test_filters_apply_to_the_same_member_and_select_matching_representative():
+    a = candidate("a", doi="10.1234/one")
+    b = candidate("b", origin="local", cod=False)
+    result = ResolutionResult("NaCl", "ClNa", [a.record, b.record],
+                              [a, b], [StructureFamily(a, [a, b])])
+    summary = catalog_summary(result)
+    rows = filter_catalog(summary, origins=["theoretical"])
+    assert rows[0]["matching_count"] == 1
+    assert rows[0]["matching_representative"] == b.key
+    assert rows[0]["publication_count"] == 1
+    assert rows[0]["matching_publication_count"] == 0
+    assert filter_catalog(summary, origins=["theoretical"], has_doi=True) == []
+    assert filter_catalog(summary, max_robs=0.01) == []
+    assert filter_catalog(summary, max_robs=0.01, include_missing_robs=True)[0]["matching_representative"] == b.key
