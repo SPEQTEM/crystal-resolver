@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import hashlib
+from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
+from functools import lru_cache
 from typing import Any
 
 import numpy as np
@@ -255,6 +258,36 @@ def _winsorize(image: np.ndarray, mask: np.ndarray | None) -> np.ndarray:
 
 
 def _radius_map(
+    shape: tuple[int, int],
+    center_xy: tuple[float, float],
+    reciprocal_step_xy: tuple[float, float] | None,
+) -> tuple[np.ndarray, float]:
+    """Radius of every pixel from ``center_xy`` (pixels, or Å⁻¹ with ``reciprocal_step_xy``).
+
+    Cached: ring detection asks for the same map once per candidate ring, and on a 4096² pattern
+    rebuilding it each time took most of the run. The returned array is read-only.
+    """
+    return _radius_map_cached(
+        tuple(int(n) for n in shape),
+        (float(center_xy[0]), float(center_xy[1])),
+        None
+        if reciprocal_step_xy is None
+        else (float(reciprocal_step_xy[0]), float(reciprocal_step_xy[1])),
+    )
+
+
+@lru_cache(maxsize=2)
+def _radius_map_cached(
+    shape: tuple[int, int],
+    center_xy: tuple[float, float],
+    reciprocal_step_xy: tuple[float, float] | None,
+) -> tuple[np.ndarray, float]:
+    radius, effective_step = _build_radius_map(shape, center_xy, reciprocal_step_xy)
+    radius.setflags(write=False)
+    return radius, effective_step
+
+
+def _build_radius_map(
     shape: tuple[int, int],
     center_xy: tuple[float, float],
     reciprocal_step_xy: tuple[float, float] | None,
@@ -1128,16 +1161,46 @@ def _families_to_phases(
     return normalized
 
 
+_REFLECTION_CACHE: OrderedDict[tuple[str, float], tuple[PredictedReflection, ...]] = OrderedDict()
+_REFLECTION_CACHE_SIZE = 128
+
+
+def _structure_fingerprint(structure: Structure) -> str:
+    """A key that changes whenever the lattice, the species or the positions change."""
+    digest = hashlib.sha256()
+    digest.update(np.round(structure.lattice.matrix, 10).tobytes())
+    digest.update(np.round(structure.frac_coords, 10).tobytes())
+    for site in structure:
+        species = sorted((str(sp), round(float(occ), 10)) for sp, occ in site.species.items())
+        digest.update(repr(species).encode())
+    return digest.hexdigest()
+
+
 def predict_reflections(structure: Structure, q_max: float) -> list[PredictedReflection]:
     """Predict allowed powder reflections of a structure up to ``q_max`` (Å⁻¹).
 
     XRD intensities provide an approximate powder-pattern prior, including multiplicity.
     They are not a dynamical electron-diffraction calculation. Results are sorted by q.
+    Cached per structure and ``q_max`` (the pymatgen pattern costs ~0.7 s per phase, several
+    seconds for large cells, and indexing asks for it at every call).
     """
     if not isinstance(structure, Structure):
         raise TypeError("structure must be a pymatgen Structure")
     if not np.isfinite(q_max) or q_max <= 0:
         raise ValueError("q_max must be finite and positive")
+    key = (_structure_fingerprint(structure), round(float(q_max), 9))
+    cached = _REFLECTION_CACHE.get(key)
+    if cached is None:
+        cached = tuple(_compute_reflections(structure, q_max))
+        _REFLECTION_CACHE[key] = cached
+        while len(_REFLECTION_CACHE) > _REFLECTION_CACHE_SIZE:
+            _REFLECTION_CACHE.popitem(last=False)
+    else:
+        _REFLECTION_CACHE.move_to_end(key)
+    return list(cached)
+
+
+def _compute_reflections(structure: Structure, q_max: float) -> list[PredictedReflection]:
     reciprocal_points = structure.lattice.reciprocal_lattice_crystallographic.get_points_in_sphere(
         [[0, 0, 0]], [0, 0, 0], q_max
     )

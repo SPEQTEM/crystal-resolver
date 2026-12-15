@@ -111,6 +111,13 @@ class LoadedImage:
         return tuple(steps)
 
 
+def _repair_unit(unit: object) -> object:
+    """Repair a micro sign garbled by some Gatan files (e.g. ``'\ufffdm'`` for ``'µm'``)."""
+    if isinstance(unit, str) and len(unit) == 2 and unit[1] == "m" and not unit[0].isascii():
+        return "um"
+    return unit
+
+
 def load_2d_image(
     path: str | Path,
     *,
@@ -189,6 +196,43 @@ def load_2d_image(
         finally:
             for handle in handles.values():
                 handle.close()
+    elif suffix in {".dm3", ".dm4"}:
+        try:
+            from rsciio.digitalmicrograph import file_reader as dm_reader
+        except ImportError as exc:
+            raise RuntimeError("DM loading requires pip install -e '.[notebook]'") from exc
+        signals = [s for s in dm_reader(path) if np.ndim(s["data"]) >= 2]
+        if not signals:
+            raise ValueError("DM file contains no image")
+        signal = signals[0]
+        array = np.asarray(signal["data"])
+        navigation_dims = array.ndim - 2
+        if navigation_dims > 0:
+            if emd_frame_index is None:
+                if any(size != 1 for size in array.shape[:-2]):
+                    raise ValueError(
+                        f"DM dataset shape={array.shape}: set EMD_FRAME_INDEX to select one image"
+                    )
+                indices = (0,) * navigation_dims
+            else:
+                indices = (
+                    (emd_frame_index,) if isinstance(emd_frame_index, int) else emd_frame_index
+                )
+                if len(indices) != navigation_dims or not all(isinstance(i, int) for i in indices):
+                    raise ValueError(f"EMD_FRAME_INDEX requires {navigation_dims} integer indices")
+            array = array[indices]
+        elif emd_frame_index is not None:
+            raise ValueError("EMD_FRAME_INDEX is set but the DM image is already 2D")
+        axes = tuple(
+            {
+                **axis,
+                "units": _repair_unit(axis.get("units")),
+                "index_in_array": axis["index_in_array"] - max(0, navigation_dims),
+            }
+            for axis in signal.get("axes", [])
+            if axis.get("index_in_array", -1) >= max(0, navigation_dims)
+        )
+        metadata = signal.get("metadata", {})
     elif suffix in {".tif", ".tiff"}:
         import tifffile
 
