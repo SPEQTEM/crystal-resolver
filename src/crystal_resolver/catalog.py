@@ -108,7 +108,7 @@ def inspect_candidate(candidate: CanonicalCandidate) -> dict:
         "doi": doi,
         "status": status or None,
         "warnings": status == "warnings" or bool((metadata or {}).get("flags"))
-            or any("CYCLE" in reason for reason in candidate.canonicalization_reasons),
+            or any("CYCLE" in reason or "CONFLICT" in reason for reason in candidate.canonicalization_reasons),
         "metadata": metadata,
         "nsites": record.attributes.get("nsites"),
         "structure_features": record.attributes.get("structure_features") or [],
