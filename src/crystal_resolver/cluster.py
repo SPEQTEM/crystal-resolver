@@ -42,6 +42,27 @@ def _to_pymatgen(candidate: CanonicalCandidate):
     return converted
 
 
+def split_convertible(
+    candidates: list[CanonicalCandidate],
+) -> tuple[list[CanonicalCandidate], list[tuple[CanonicalCandidate, str]]]:
+    """Separate candidates that convert to a periodic pymatgen Structure from those that do not.
+
+    One unreadable record (for example a COD entry whose site occupancies sum to more than 1)
+    would otherwise abort :func:`cluster_structure_families` for the whole query. Returns the
+    convertible candidates and ``(candidate, reason)`` for the others.
+    """
+    kept: list[CanonicalCandidate] = []
+    rejected: list[tuple[CanonicalCandidate, str]] = []
+    for candidate in candidates:
+        try:
+            _to_pymatgen(candidate)
+        except Exception as exc:  # noqa: BLE001 - any conversion failure is reported, not raised
+            rejected.append((candidate, f"not convertible to a periodic structure: {exc}"))
+        else:
+            kept.append(candidate)
+    return kept, rejected
+
+
 def candidate_score(candidate: CanonicalCandidate) -> tuple[int, int, int, str]:
     """Deterministic representative preference within an already-matched family.
 

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from .cod import COD_FIELDS
@@ -89,6 +89,62 @@ def _records_from_client_result(result: dict[str, Any], filter_string: str) -> l
     return records
 
 
+def _errors_from_client_result(result: dict[str, Any], filter_string: str) -> dict[str, str]:
+    """``{provider URL: first error message}`` for the providers that answered with errors.
+
+    The OPTIMADE client reports a failing provider (down, timeout, unsupported filter) in the
+    ``errors`` list of its payload, next to an empty ``data`` list. Without reading it, "provider
+    failed" cannot be told apart from "no matching structures".
+    """
+    errors: dict[str, str] = {}
+    provider_payloads = result.get("structures", {}).get(filter_string, {})
+    for provider_url, payload in provider_payloads.items():
+        messages = payload.get("errors") or []
+        if messages:
+            errors[provider_url] = str(messages[0])
+    return errors
+
+
+# Some providers refuse the formula filter (HTTP 501 "not implemented", e.g. AFLOW, TCOD) or time out
+# on it, but answer a filter on the elements. They are asked again that way in ``search_formula``.
+FORMULA_FILTER_FALLBACK_SIGNS: tuple[str, ...] = (
+    "501 -",
+    "not supported",
+    "not implemented",
+    "timeout",
+    "504 -",
+)
+
+
+def _needs_elements_fallback(provider_url: str, error: str) -> bool:
+    if "crystallography.net/cod" in provider_url.lower():
+        return False  # COD is queried with its own supported filter
+    lowered = error.lower()
+    return any(sign.lower() in lowered for sign in FORMULA_FILTER_FALLBACK_SIGNS)
+
+
+def _same_reduced_formula(attributes: dict[str, Any], normalized_formula: str) -> bool:
+    """Whether a record has the searched composition (compared as reduced formulas)."""
+    _, Composition = _load_dependencies()
+
+    def reduced(value: Any) -> str | None:
+        try:
+            return Composition(str(value).replace(" ", "")).reduced_formula
+        except Exception:  # noqa: BLE001 - an unparsable formula field: the next one is tried
+            return None
+
+    target = Composition(normalized_formula).reduced_formula
+    for key in (
+        "chemical_formula_reduced",
+        "chemical_formula_hill",
+        "chemical_formula_descriptive",
+    ):
+        found = reduced(attributes[key]) if attributes.get(key) else None
+        if found is not None:
+            return found == target
+    return False
+
+
 @dataclass(slots=True)
 class OptimadeSearch:
     """Federated OPTIMADE discovery with COD metadata enrichment."""
@@ -97,6 +153,18 @@ class OptimadeSearch:
     exclude_providers: tuple[str, ...] | None = None
     max_results_per_provider: int = 250
     silent: bool = True
+    elements_fallback: bool = True
+    # Filled by each search: providers that answered with an error, and providers reached
+    # only through the elements fallback.
+    provider_errors: dict[str, str] = field(default_factory=dict, init=False, repr=False)
+    provider_notes: list[str] = field(default_factory=list, init=False, repr=False)
+
+    def _get(self, client, filter_string: str, response_fields: list[str]) -> list[CandidateRecord]:
+        result = client.get(
+            filter=filter_string, endpoint="structures", response_fields=response_fields
+        )
+        self.provider_errors.update(_errors_from_client_result(result, filter_string))
+        return _records_from_client_result(result, filter_string)
 
     def _client(self, *, base_urls: list[str] | None = None):
         OptimadeClient, _ = _load_dependencies()
@@ -119,16 +187,12 @@ class OptimadeSearch:
 
     def _search_filter(self, filter_string: str, cod_filter_string: str) -> list[CandidateRecord]:
         records: list[CandidateRecord] = []
+        self.provider_errors.clear()
+        self.provider_notes.clear()
         if self.include_providers is None or any(
             provider != "cod" for provider in self.include_providers
         ):
-            client = self._client()
-            common_result = client.get(
-                filter=filter_string,
-                endpoint="structures",
-                response_fields=list(COMMON_STRUCTURE_FIELDS),
-            )
-            records = _records_from_client_result(common_result, filter_string)
+            records = self._get(self._client(), filter_string, list(COMMON_STRUCTURE_FIELDS))
 
         include_cod = (
             (self.include_providers is None or "cod" in self.include_providers)
@@ -139,13 +203,11 @@ class OptimadeSearch:
 
         # COD is intentionally enriched in a second request. Provider-specific fields are
         # not portable response fields and should not be sent to unrelated databases.
-        cod_client = self._client(base_urls=[COD_BASE_URL])
-        cod_result = cod_client.get(
-            filter=cod_filter_string,
-            endpoint="structures",
-            response_fields=[*COMMON_STRUCTURE_FIELDS, *COD_FIELDS],
+        enriched_cod = self._get(
+            self._client(base_urls=[COD_BASE_URL]),
+            cod_filter_string,
+            [*COMMON_STRUCTURE_FIELDS, *COD_FIELDS],
         )
-        enriched_cod = _records_from_client_result(cod_result, cod_filter_string)
 
         # Replace the federated COD projection with the richer COD projection.
         non_cod = [record for record in records if record.provider != "cod"]
@@ -154,7 +216,46 @@ class OptimadeSearch:
     def search_formula(self, formula: str) -> tuple[str, list[CandidateRecord]]:
         normalized, filter_string = exact_formula_filter(formula)
         cod_filter = f'chemical_formula_hill = "{normalized}"'
-        return normalized, self._search_filter(filter_string, cod_filter)
+        records = self._search_filter(filter_string, cod_filter)
+        if self.elements_fallback:
+            records.extend(self._elements_fallback(normalized))
+        return normalized, records
+
+    def _elements_fallback(self, normalized_formula: str) -> list[CandidateRecord]:
+        """Ask again, by elements, the providers that refused or timed out on the formula filter.
+
+        Only records with the searched reduced formula are kept. A provider that answers is
+        removed from ``provider_errors`` and listed in ``provider_notes``.
+        """
+        retry = [
+            url
+            for url, error in self.provider_errors.items()
+            if _needs_elements_fallback(url, error)
+        ]
+        if not retry:
+            return []
+        _, Composition = _load_dependencies()
+        fallback = elements_filter(
+            sorted(element.symbol for element in Composition(normalized_formula).elements)
+        )
+        found: list[CandidateRecord] = []
+        for url in retry:
+            previous = self.provider_errors.pop(url)
+            records = self._get(
+                self._client(base_urls=[url]), fallback, list(COMMON_STRUCTURE_FIELDS)
+            )
+            if url in self.provider_errors:  # the elements filter failed too: keep the first error
+                self.provider_errors[url] = previous
+                continue
+            matching = [
+                r for r in records if _same_reduced_formula(r.attributes, normalized_formula)
+            ]
+            found.extend(matching)
+            self.provider_notes.append(
+                f"{_provider_name(url)}: {len(matching)} record(s) found with the elements filter "
+                "(the formula filter failed)"
+            )
+        return found
 
     def search_elements(self, elements: Sequence[str]) -> tuple[str, list[CandidateRecord]]:
         """Search providers for structures containing exactly ``elements``.
@@ -168,11 +269,9 @@ class OptimadeSearch:
 
     def fetch_cod_by_id(self, structure_id: str) -> CandidateRecord | None:
         filter_string = f'id = "{structure_id}"'
-        client = self._client(base_urls=[COD_BASE_URL])
-        result = client.get(
-            filter=filter_string,
-            endpoint="structures",
-            response_fields=[*COMMON_STRUCTURE_FIELDS, *COD_FIELDS],
+        records = self._get(
+            self._client(base_urls=[COD_BASE_URL]),
+            filter_string,
+            [*COMMON_STRUCTURE_FIELDS, *COD_FIELDS],
         )
-        records = _records_from_client_result(result, filter_string)
         return records[0] if records else None

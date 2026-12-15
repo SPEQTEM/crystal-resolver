@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
-from .cluster import FamilyMatcherConfig, cluster_structure_families
+from .cluster import FamilyMatcherConfig, cluster_structure_families, split_convertible
 from .cod import canonicalize_cod_records
 from .models import ResolutionResult
 from .search import OptimadeSearch
@@ -25,15 +25,20 @@ class CrystalStructureResolver:
             fetch_cod_by_id=self.search.fetch_cod_by_id,
             exclude_statuses=self.exclude_cod_statuses,
         )
-        families = cluster_structure_families(canonicalized.candidates, config=self.matcher)
+        convertible, unconvertible = split_convertible(canonicalized.candidates)
+        families = cluster_structure_families(convertible, config=self.matcher)
 
         return ResolutionResult(
             query_formula=formula,
             optimade_formula=normalized_formula,
             raw_records=raw_records,
-            canonical_candidates=canonicalized.candidates,
+            canonical_candidates=convertible,
             families=families,
-            dropped_records=canonicalized.dropped,
+            dropped_records=[
+                *canonicalized.dropped,
+                *((candidate.record, reason) for candidate, reason in unconvertible),
+            ],
+            **self._provider_report(),
         )
 
     def resolve_elements(self, elements: Sequence[str]) -> ResolutionResult:
@@ -58,13 +63,26 @@ class CrystalStructureResolver:
             fetch_cod_by_id=self.search.fetch_cod_by_id,
             exclude_statuses=self.exclude_cod_statuses,
         )
-        families = cluster_structure_families(canonicalized.candidates, config=self.matcher)
+        convertible, unconvertible = split_convertible(canonicalized.candidates)
+        families = cluster_structure_families(convertible, config=self.matcher)
 
         return ResolutionResult(
             query_formula="elements:" + ",".join(sorted(wanted)),
             optimade_formula=filter_string,
             raw_records=raw_records,
-            canonical_candidates=canonicalized.candidates,
+            canonical_candidates=convertible,
             families=families,
-            dropped_records=[*element_dropped, *canonicalized.dropped],
+            dropped_records=[
+                *element_dropped,
+                *canonicalized.dropped,
+                *((candidate.record, reason) for candidate, reason in unconvertible),
+            ],
+            **self._provider_report(),
         )
+
+    def _provider_report(self) -> dict:
+        """Provider errors and notes of the last search (empty for searches that do not keep them)."""
+        return {
+            "provider_errors": dict(getattr(self.search, "provider_errors", None) or {}),
+            "provider_notes": list(getattr(self.search, "provider_notes", None) or []),
+        }
