@@ -189,5 +189,15 @@ def canonicalize_cod_records(
             if reason not in candidate.canonicalization_reasons:
                 candidate.canonicalization_reasons.append(reason)
 
-    passthrough = [CanonicalCandidate(record=record) for record in non_cod]
-    return CanonicalizationResult(candidates=[*grouped.values(), *passthrough], dropped=dropped)
+    # Identical provider keys can recur across pagination or fallback searches.
+    # Do not count repetitions of the same key as additional determinations.
+    passthrough: dict[str, CanonicalCandidate] = {}
+    for record in non_cod:
+        existing = passthrough.get(record.key)
+        if existing is None:
+            passthrough[record.key] = CanonicalCandidate(record=record)
+            continue
+        reason = "REPEATED_RECORD_KEY" if record.resource == existing.record.resource else "CONFLICTING_RECORD_KEY"
+        if reason not in existing.canonicalization_reasons:
+            existing.canonicalization_reasons.append(reason)
+    return CanonicalizationResult(candidates=[*grouped.values(), *passthrough.values()], dropped=dropped)
