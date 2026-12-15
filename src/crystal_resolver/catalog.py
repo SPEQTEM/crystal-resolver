@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from urllib.parse import urlsplit
 
-from .cluster import FamilyMatcherConfig, _to_pymatgen
+from .cluster import FamilyMatcherConfig, _to_pymatgen, candidate_score
 from .cod import is_cod, parse_cod_metadata
 from .models import CanonicalCandidate, ResolutionResult
 from .resolver import CrystalStructureResolver
@@ -149,7 +149,7 @@ def catalog_summary(result: ResolutionResult) -> dict:
     """
     families = []
     for family in result.families:
-        members = [inspect_candidate(c) for c in family.members]
+        members = [inspect_candidate(c) for c in sorted(family.members, key=candidate_score, reverse=True)]
         origins = Counter(m["origin"] for m in members)
         dois = {m["doi"] for m in members if m["doi"]}
         representative = family.representative
@@ -230,12 +230,75 @@ def export_candidate(result: ResolutionResult, key: str) -> dict:
     candidate = next((c for c in result.canonical_candidates if c.key == key), None)
     if candidate is None:
         raise KeyError(key)
+    return export_record(candidate, query=result.query_formula, filter_string=result.optimade_formula)
+
+
+def export_record(candidate: CanonicalCandidate, *, query: str, filter_string: str) -> dict:
+    """Export a saved canonical record with its exact OPTIMADE resource."""
     structure = _to_pymatgen(candidate)
     return {
         "cif": structure.to(fmt="cif"),
         "record": inspect_candidate(candidate),
         "geometry": _geometry(candidate),
         "resource": candidate.record.resource,
-        "query": result.query_formula,
-        "filter": result.optimade_formula,
+        "query": query,
+        "filter": filter_string,
     }
+
+
+def filter_catalog(summary: dict, *, formula: str = "", origins=(), providers=(),
+                   crystal_system: str = "", no_warnings: bool = False,
+                   has_doi: bool = False, min_publications: int = 0,
+                   max_robs: float | None = None, include_missing_robs: bool = False,
+                   sort: str = "formula") -> list[dict]:
+    """Filter members first, then families. Keep global and filtered counts separate.
+
+    R_obs is not interchangeable with R_all, weighted R or other quality metrics.
+    Symmetry is that of the original family representative.
+    """
+    families = []
+    for family in summary["families"]:
+        if formula and formula.casefold() not in str(family["formula"]).casefold():
+            continue
+        if crystal_system and family["geometry"]["crystal_system"] != crystal_system:
+            continue
+        members = []
+        for m in family["members"]:
+            if origins and m["origin"] not in origins:
+                continue
+            if providers and m["provider"] not in providers:
+                continue
+            if no_warnings and m["warnings"]:
+                continue
+            if has_doi and not m["doi"]:
+                continue
+            if max_robs is not None:
+                value = (m["metadata"] or {}).get("robs")
+                try:
+                    value = float(value)
+                except (TypeError, ValueError):
+                    value = None
+                if value is None:
+                    if not include_missing_robs:
+                        continue
+                elif not 0 <= value <= max_robs:
+                    continue
+            members.append(m)
+        publications = len({m["doi"] for m in members if m["doi"]})
+        if not members or publications < min_publications:
+            continue
+        families.append({
+            **family,
+            "members": members,
+            "matching_count": len(members),
+            "matching_publication_count": publications,
+            "matching_origin_counts": dict(Counter(m["origin"] for m in members)),
+            "matching_representative": members[0]["key"],
+        })
+    if sort == "publications":
+        families.sort(key=lambda f: (-f["matching_publication_count"], -f["matching_count"], f["id"]))
+    elif sort == "records":
+        families.sort(key=lambda f: (-f["matching_count"], f["id"]))
+    else:
+        families.sort(key=lambda f: (str(f["formula"] or ""), -f["matching_count"], f["id"]))
+    return families
