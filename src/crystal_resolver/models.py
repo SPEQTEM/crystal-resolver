@@ -94,3 +94,5 @@ class ResolutionResult:
     canonical_candidates: list[CanonicalCandidate]
     families: list[StructureFamily]
     dropped_records: list[tuple[CandidateRecord, str]] = field(default_factory=list)
+    provider_errors: dict[str, str] = field(default_factory=dict)
+    provider_notes: list[str] = field(default_factory=list)

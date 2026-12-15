@@ -72,4 +72,6 @@ def result_summary(result: ResolutionResult) -> dict[str, Any]:
         "dropped": [
             {"key": record.key, "reason": reason} for record, reason in result.dropped_records
         ],
+        "provider_errors": dict(result.provider_errors),
+        "provider_notes": list(result.provider_notes),
     }
