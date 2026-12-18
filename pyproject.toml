@@ -9,6 +9,7 @@ description = "Deterministic crystal-structure discovery and family reduction ov
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
+  "httpx>=0.25",
   "numpy>=2.0",
   "scipy>=1.14",
   "optimade[http-client]>=1.2,<2",
