@@ -9,6 +9,7 @@ from .cod import COD_FIELDS
 from .models import CandidateRecord
 
 COD_BASE_URL = "https://www.crystallography.net/cod/optimade"
+COD_HTTP_URL = COD_BASE_URL.replace("https://", "http://", 1)
 
 COMMON_STRUCTURE_FIELDS: tuple[str, ...] = (
     "chemical_formula_reduced",
@@ -226,6 +227,39 @@ class OptimadeSearch:
             )
         return OptimadeClient(**kwargs)
 
+    def _get_cod(self, filter_string: str) -> list[CandidateRecord]:
+        """Retry the same OPTIMADE query on HTTP if HTTPS fails.
+
+        Keep the actual transport in each record, but report against the
+        registered COD endpoint so callers retain a single database report.
+        """
+        fields = [*COMMON_STRUCTURE_FIELDS, *COD_FIELDS]
+        failures = []
+        for url in (COD_BASE_URL, COD_HTTP_URL):
+            self.provider_errors.pop(url, None)
+            try:
+                records = self._get(self._client(base_urls=[url]), filter_string, fields)
+                error = self.provider_errors.pop(url, None)
+                report = self.provider_reports.pop(url, None)
+                if error is None and report is not None:
+                    self.provider_errors.pop(COD_BASE_URL, None)
+                    self.provider_reports[COD_BASE_URL] = {**report, "endpoint": url}
+                    if failures:
+                        self.provider_notes.append(
+                            f"COD: recovered via {url}; previous errors: {'; '.join(failures)}"
+                        )
+                    return records
+                failures.append(f"{url}: {error or 'missing provider response'}")
+            except Exception as exc:
+                failures.append(f"{url}: {type(exc).__name__}: {exc!r}")
+        error = "; ".join(failures)
+        self.provider_errors[COD_BASE_URL] = error
+        self.provider_reports[COD_BASE_URL] = {
+            "retrieved": 0, "limit": self.max_results_per_provider,
+            "possibly_truncated": False, "error": error, "filter": filter_string,
+        }
+        return []
+
     def _search_filter(self, filter_string: str, cod_filter_string: str) -> list[CandidateRecord]:
         records: list[CandidateRecord] = []
         self.provider_errors.clear()
@@ -253,11 +287,7 @@ class OptimadeSearch:
 
         # COD is intentionally enriched in a second request. Provider-specific fields are
         # not portable response fields and should not be sent to unrelated databases.
-        enriched_cod = self._get(
-            self._client(base_urls=[COD_BASE_URL]),
-            cod_filter_string,
-            [*COMMON_STRUCTURE_FIELDS, *COD_FIELDS],
-        )
+        enriched_cod = self._get_cod(cod_filter_string)
 
         # Replace the federated COD projection with the richer COD projection.
         non_cod = [record for record in records if record.provider != "cod"]
@@ -325,10 +355,7 @@ class OptimadeSearch:
         # Redirect lookups must not overwrite the original search statistics.
         reports, errors = self.provider_reports.copy(), self.provider_errors.copy()
         try:
-            records = self._get(
-                self._client(base_urls=[COD_BASE_URL]), filter_string,
-                [*COMMON_STRUCTURE_FIELDS, *COD_FIELDS],
-            )
+            records = self._get_cod(filter_string)
             return records[0] if records else None
         finally:
             self.provider_reports = reports
