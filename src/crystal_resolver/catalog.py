@@ -180,8 +180,18 @@ def catalog_summary(result: ResolutionResult) -> dict:
     }
 
 
+def parse_elements(query):
+    import re
+    from pymatgen.core import Element
+
+    symbols = list(dict.fromkeys(re.split(r"[\s,;\-]+", query.strip())))
+    for symbol in symbols:
+        Element(symbol)
+    return symbols
+
+
 def resolve_catalog(query: str, mode: str, databases: list[Database], *,
-                    max_results_per_provider: int = 250) -> tuple[ResolutionResult, dict]:
+                    max_results_per_provider: int = 250, search=None) -> tuple[ResolutionResult, dict]:
     """Resolve the selected endpoints with the ordinary CrystalStructureResolver."""
     if not databases:
         raise ValueError("Select at least one database.")
@@ -189,7 +199,7 @@ def resolve_catalog(query: str, mode: str, databases: list[Database], *,
         raise ValueError("Result limit must be between 1 and 5000 per database.")
     if not query.strip():
         raise ValueError("Enter a formula or a chemical system.")
-    search = OptimadeSearch(
+    search = search or OptimadeSearch(
         database_urls=tuple(d.url for d in databases),
         max_results_per_provider=max_results_per_provider,
         http_timeout=30, max_attempts=2, request_origin=True,
@@ -199,12 +209,7 @@ def resolve_catalog(query: str, mode: str, databases: list[Database], *,
     if mode == "formula":
         result = resolver.resolve_formula(query.strip())
     elif mode == "elements":
-        import re
-        from pymatgen.core import Element
-
-        symbols = list(dict.fromkeys(re.split(r"[\s,;\-]+", query.strip())))
-        for symbol in symbols:
-            Element(symbol)
+        symbols = parse_elements(query)
         result = resolver.resolve_elements(symbols)
     else:
         raise ValueError("Unsupported search mode.")
