@@ -24,7 +24,7 @@ def _write(path, value):
 
 def _provider(path, db, mode, value, limit):
     search = OptimadeSearch(database_urls=(db.url,), max_results_per_provider=limit,
-                            http_timeout=12, max_attempts=2, request_origin=True)
+                            http_timeout=3 if db.provider == "cod" else 12, max_attempts=2, request_origin=True)
     try:
         method = search.search_formula if mode == "formula" else search.search_elements
         _, records = method(value)
@@ -52,6 +52,14 @@ def _provider(path, db, mode, value, limit):
         _write(path.with_suffix(".error"), f"{type(exc).__name__}: {exc}")
 
 
+def _native(path, mode, value, limit, prior):
+    try:
+        from .native_cod import recover
+        recover(mode, value, limit, prior, lambda data: _write(path, data))
+    except (Exception, SystemExit) as exc:
+        _write(path.with_suffix(".error"), f"{prior} | COD native: {type(exc).__name__}: {exc}")
+
+
 def acquire(root, databases, mode, value, limit, *, per_provider=30, total=90,
             concurrency=8, target=_provider):
     """Run only in the dedicated single-threaded worker. Deadlines include retries."""
@@ -60,6 +68,7 @@ def acquire(root, databases, mode, value, limit, *, per_provider=30, total=90,
     states = [{"name": d.name, "state": "queued"} for d in databases]
     waiting = list(range(len(databases)))
     active = {}
+    cod_cutoffs = {}
     changed = True
     try:
         while waiting or active:
@@ -67,6 +76,8 @@ def acquire(root, databases, mode, value, limit, *, per_provider=30, total=90,
                 i = waiting.pop(0)
                 proc = ctx.Process(target=target, args=(root / str(i), databases[i], mode, value, limit))
                 end = time.monotonic() + per_provider
+                if target is _provider and databases[i].provider == "cod":
+                    cod_cutoffs[i] = time.monotonic() + min(9, per_provider / 3)
                 proc.start()
                 active[i] = proc, end
                 states[i]["state"] = "running"
@@ -78,6 +89,28 @@ def acquire(root, databases, mode, value, limit, *, per_provider=30, total=90,
                 changed = True
             for i, (proc, end) in list(active.items()):
                 path = root / str(i)
+                # Reserve part of COD's existing budget for the independent native API.
+                now = time.monotonic()
+                if i in cod_cutoffs and now < min(deadline, end) and (
+                    not proc.is_alive() or now >= cod_cutoffs[i]
+                ):
+                    del cod_cutoffs[i]
+                    data = json.loads(path.read_text()) if path.exists() else {}
+                    primary = path.with_suffix(".error")
+                    if not data.get("records") and (not data or data.get("errors") or primary.exists()):
+                        if proc.is_alive():
+                            proc.kill()
+                        proc.join()
+                        prior = (json.loads(primary.read_text()) if primary.exists() else
+                                 data.get("errors", {}).get(COD_BASE_URL) or "OPTIMADE timeout or unavailable")
+                        primary.unlink(missing_ok=True)
+                        path.with_suffix(".failed").unlink(missing_ok=True)
+                        proc = ctx.Process(target=_native, args=(path, mode, value, limit, prior))
+                        proc.start()
+                        active[i] = proc, end
+                        states[i]["state"] = "native COD"
+                        changed = True
+                        continue
                 if proc.is_alive():
                     if time.monotonic() < min(deadline, end):
                         continue

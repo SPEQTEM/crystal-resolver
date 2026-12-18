@@ -36,6 +36,9 @@ def _load_matcher_dependencies():
 
 def _to_pymatgen(candidate: CanonicalCandidate):
     OptimadeStructure, _, PymatgenStructure = _load_matcher_dependencies()
+    resource = candidate.record.resource
+    if is_cod(candidate.record) and resource.get("format") == "cod-native-cif":
+        return PymatgenStructure.from_str(resource["cif"], fmt="cif", primitive=False)
     converted = OptimadeStructure(candidate.record.resource).as_pymatgen
     if not isinstance(converted, PymatgenStructure):
         raise ValueError(f"{candidate.key} is not a periodic pymatgen Structure")
