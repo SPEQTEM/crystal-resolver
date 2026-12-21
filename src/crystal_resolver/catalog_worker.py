@@ -23,6 +23,7 @@ def _write(path, value):
 
 
 def _provider(path, db, mode, value, limit):
+    signal.signal(signal.SIGALRM, signal.SIG_IGN)
     search = OptimadeSearch(database_urls=(db.url,), max_results_per_provider=limit,
                             http_timeout=3 if db.provider == "cod" else 12, max_attempts=2, request_origin=True)
     try:
@@ -53,6 +54,7 @@ def _provider(path, db, mode, value, limit):
 
 
 def _native(path, mode, value, limit, prior):
+    signal.signal(signal.SIGALRM, signal.SIG_IGN)
     try:
         from .native_cod import recover
         recover(mode, value, limit, prior, lambda data: _write(path, data))
@@ -215,8 +217,13 @@ if __name__ == "__main__":
         signal.signal(signal.SIGTERM, _stop)
         signal.signal(signal.SIGALRM, _watch_parent)
         signal.alarm(2)
-        _write(directory / "result", run(directory, json.loads((directory / "input").read_text())))
+        result = run(directory, json.loads((directory / "input").read_text()))
+        # Stop the watchdog before interpreter shutdown: a pending alarm firing
+        # after CPython resets handlers to SIG_DFL would kill us with SIGALRM (-14).
+        signal.alarm(0)
+        _write(directory / "result", result)
     except (Exception, SystemExit) as exc:
+        signal.alarm(0)
         if isinstance(exc, InterruptedError):
             sys.exit(130)
         _write(directory / "error", f"{type(exc).__name__}: {exc}")
