@@ -92,7 +92,10 @@ def recover(mode, value, limit, prior, save, *, transport=None):
         params = {f"el{i}": symbol for i, symbol in enumerate(sorted(elements), 1)}
         params.update(strictmin=len(elements), strictmax=len(elements))
     params["format"] = "json"
-    with httpx.Client(timeout=httpx.Timeout(5, connect=2), transport=transport,
+    # result.php answers in ~10 s from the workstation (measured); the old 5 s
+    # read timeout killed every native COD recovery. The worker's COD cutoff
+    # still bounds the overall time.
+    with httpx.Client(timeout=httpx.Timeout(25, connect=5), transport=transport,
                       follow_redirects=False) as client:
         base, rows, failures = _rows(client, params)
         unique = {}

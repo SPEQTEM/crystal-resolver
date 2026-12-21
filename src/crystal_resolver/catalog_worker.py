@@ -24,8 +24,11 @@ def _write(path, value):
 
 def _provider(path, db, mode, value, limit):
     signal.signal(signal.SIGALRM, signal.SIG_IGN)
+    # COD's OPTIMADE endpoint answers in ~7 s from the workstation (measured),
+    # so 3 s was too tight and every COD query timed out. Keep it under the
+    # per-provider budget (30 s).
     search = OptimadeSearch(database_urls=(db.url,), max_results_per_provider=limit,
-                            http_timeout=3 if db.provider == "cod" else 12, max_attempts=2, request_origin=True)
+                            http_timeout=20 if db.provider == "cod" else 12, max_attempts=2, request_origin=True)
     try:
         method = search.search_formula if mode == "formula" else search.search_elements
         _, records = method(value)
@@ -79,7 +82,9 @@ def acquire(root, databases, mode, value, limit, *, per_provider=30, total=90,
                 proc = ctx.Process(target=target, args=(root / str(i), databases[i], mode, value, limit))
                 end = time.monotonic() + per_provider
                 if target is _provider and databases[i].provider == "cod":
-                    cod_cutoffs[i] = time.monotonic() + min(9, per_provider / 3)
+                    # result.php answers in ~10 s from the workstation (measured);
+                    # leave the rest of the per-provider budget for the native API.
+                    cod_cutoffs[i] = time.monotonic() + min(24, per_provider - 6)
                 proc.start()
                 active[i] = proc, end
                 states[i]["state"] = "running"
