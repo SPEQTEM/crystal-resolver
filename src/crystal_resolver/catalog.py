@@ -40,8 +40,15 @@ def discover_databases() -> dict:
         except Exception as exc:
             return [], str(exc)
 
-    providers = get_providers()
-    errors = {} if providers else {"registry": "No providers returned by registry discovery"}
+    # The public registry endpoint (providers.optimade.org/v1/link) is currently
+    # unreachable (404): never let a registry failure discard the built-in COD entry.
+    try:
+        providers = get_providers()
+    except Exception as exc:
+        providers = []
+        errors = {"registry": f"{type(exc).__name__}: {exc}"}
+    else:
+        errors = {} if providers else {"registry": "No providers returned by registry discovery"}
     databases = {"cod": Database("cod", "Crystallography Open Database", "cod", COD_BASE_URL)}
     with ThreadPoolExecutor(max_workers=8) as executor:
         for provider, (items, error) in zip(providers, executor.map(children, providers)):
