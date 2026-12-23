@@ -24,11 +24,12 @@ def _write(path, value):
 
 def _provider(path, db, mode, value, limit):
     signal.signal(signal.SIGALRM, signal.SIG_IGN)
-    # COD's OPTIMADE endpoint answers in ~7 s from the workstation (measured),
-    # so 3 s was too tight and every COD query timed out. Keep it under the
-    # per-provider budget (30 s).
+    # COD's OPTIMADE endpoint answers in ~6-8 s when reachable, but the
+    # university egress intermittently resets the TLS handshake, so retry:
+    # 4 attempts x 8 s ~= 32 s, within COD's 36 s per-provider budget (see acquire).
     search = OptimadeSearch(database_urls=(db.url,), max_results_per_provider=limit,
-                            http_timeout=20 if db.provider == "cod" else 12, max_attempts=2, request_origin=True)
+                            http_timeout=8 if db.provider == "cod" else 12,
+                            max_attempts=4 if db.provider == "cod" else 2, request_origin=True)
     try:
         method = search.search_formula if mode == "formula" else search.search_elements
         _, records = method(value)
@@ -80,11 +81,13 @@ def acquire(root, databases, mode, value, limit, *, per_provider=30, total=90,
             while waiting and len(active) < concurrency and time.monotonic() < deadline:
                 i = waiting.pop(0)
                 proc = ctx.Process(target=target, args=(root / str(i), databases[i], mode, value, limit))
-                end = time.monotonic() + per_provider
-                if target is _provider and databases[i].provider == "cod":
+                cod = target is _provider and databases[i].provider == "cod"
+                budget = 36 if cod else per_provider
+                end = time.monotonic() + budget
+                if cod:
                     # result.php answers in ~10 s from the workstation (measured);
-                    # leave the rest of the per-provider budget for the native API.
-                    cod_cutoffs[i] = time.monotonic() + min(24, per_provider - 6)
+                    # leave the rest of COD's budget for the native API.
+                    cod_cutoffs[i] = time.monotonic() + min(30, budget - 6)
                 proc.start()
                 active[i] = proc, end
                 states[i]["state"] = "running"
