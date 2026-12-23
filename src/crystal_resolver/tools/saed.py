@@ -18,11 +18,15 @@ def zone_axis_pattern(
     zone_axis: tuple[int, int, int],
     voltage: float = 300.0,
     two_theta_max: float = 10.0,
+    camera_length: float = 73.0,
 ) -> list[dict[str, Any]]:
     """Kinematical SAED pattern of ``structure`` along ``zone_axis`` ([u v w]).
 
-    Returns spots as dicts with ``hkl``, ``q`` (Å⁻¹), ``x``/``y`` (detector-plane
-    coordinates, Å⁻¹) and relative ``intensity``, sorted by q.
+    ``camera_length`` is the effective camera length in cm (default 73 cm,
+    i.e. roughly 730 mm). It scales the film coordinates; the derived q values
+    are independent of it. Returns spots as dicts with ``hkl``, ``q`` (Å⁻¹),
+    ``x``/``y`` (detector-plane coordinates, Å⁻¹) and relative ``intensity``,
+    sorted by q.
     """
     if len(zone_axis) != 3 or not all(int(v) == v for v in zone_axis):
         raise ValueError("zone_axis must be three integers [u v w]")
@@ -33,16 +37,16 @@ def zone_axis_pattern(
     from pymatgen.analysis.diffraction import tem as tem_mod
 
     if hasattr(tem_mod, "TEMCalculator"):
-        return _pattern_tem_calculator(tem_mod.TEMCalculator, structure, (u, v, w), voltage, two_theta_max)
+        return _pattern_tem_calculator(tem_mod.TEMCalculator, structure, (u, v, w), voltage, two_theta_max, camera_length)
     if hasattr(tem_mod, "ElectronDiffractionCalculator"):
         return _pattern_legacy(tem_mod.ElectronDiffractionCalculator, structure, (u, v, w), voltage, two_theta_max)
     raise RuntimeError("no TEM diffraction calculator available in this pymatgen version")
 
 
-def _pattern_tem_calculator(calc_cls, structure, zone, voltage, two_theta_max):
+def _pattern_tem_calculator(calc_cls, structure, zone, voltage, two_theta_max, camera_length):
     # TEMCalculator takes the zone axis as beam_direction; get_pattern returns a
     # DataFrame whose Position column is in film coordinates (cm at camera_length).
-    calc = calc_cls(voltage=voltage, beam_direction=zone)
+    calc = calc_cls(voltage=voltage, beam_direction=zone, camera_length=camera_length)
     table = calc.get_pattern(structure)
     lam = float(calc.wavelength_rel())  # angstrom
     cam = float(calc.camera_length)  # cm, same unit as the Position values
