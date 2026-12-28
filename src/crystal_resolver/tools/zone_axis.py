@@ -80,10 +80,20 @@ class ZoneAxisHypothesis:
     normalized_rms_error: float
     matched_fraction: float
     score: float
+    hkl_families: frozenset[tuple[int, int, int]]
 
     @property
     def support_groups(self) -> int:
         return len(self.matches)
+
+    @property
+    def support_families(self) -> int:
+        """Matched reflections deduplicated by crystal point-group symmetry.
+
+        Symmetry-equivalent reflections such as (011) and (0-11) are one family:
+        they are not independent evidence for the orientation.
+        """
+        return len(self.hkl_families)
 
     @property
     def matched_group_indices(self) -> frozenset[int]:
@@ -144,6 +154,41 @@ def _canonical_hkl(hkl: tuple[int, int, int]) -> tuple[int, int, int]:
         if value < 0:
             return tuple(-component for component in hkl)
     return hkl
+
+
+_IDENTITY_3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+
+
+def _point_group_rotations(structure: Structure) -> list[list[list[float]]]:
+    """Fractional rotation matrices of the crystal point group (identity on failure)."""
+    try:
+        from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
+
+        ops = SpacegroupAnalyzer(structure, symprec=0.05).get_symmetry()
+        matrices = [np.asarray(r, dtype=float).tolist() for r in ops.rotation_matrices]
+        return matrices or [_IDENTITY_3]
+    except Exception:
+        return [_IDENTITY_3]
+
+
+def _orbit_representative(
+    hkl: tuple[int, int, int],
+    rotation_matrices: list[list[list[float]]],
+) -> tuple[int, int, int]:
+    """Canonical hkl of its point-group orbit, with Friedel pairs identified.
+
+    Reciprocal row vectors transform as ``hkl' = hkl @ R`` in fractional coords.
+    """
+    best = _canonical_hkl(hkl)
+    for matrix in rotation_matrices:
+        rotated = tuple(
+            int(round(sum(hkl[i] * matrix[i][j] for i in range(3))))
+            for j in range(3)
+        )
+        candidate = _canonical_hkl(rotated)
+        if candidate < best:
+            best = candidate
+    return best
 
 
 def _line_angle_deg(v1: np.ndarray, v2: np.ndarray) -> float:
@@ -505,6 +550,8 @@ def _build_phase_hypotheses(
     )
     if len(reflections) < 2:
         return []
+    rotations = _point_group_rotations(phase.structure)
+    family_of = {r.hkl: _orbit_representative(r.hkl, rotations) for r in reflections}
     orientations = _orientation_candidates(groups, reflections, config=config)
     vectors = np.array([reflection.g for reflection in reflections])
     hkls = np.array([reflection.hkl for reflection in reflections], dtype=int)
@@ -528,6 +575,7 @@ def _build_phase_hypotheses(
         )
         if (len(refined_matches), -refined_normalized_rms) > (len(matches), -normalized_rms):
             matches, rms, normalized_rms = refined_matches, refined_rms, refined_normalized_rms
+        families = frozenset(family_of[tuple(match.hkl)] for match in matches)
         hypothesis = ZoneAxisHypothesis(
             phase_index=phase_index,
             phase_label=phase.label,
@@ -539,7 +587,8 @@ def _build_phase_hypotheses(
             rms_q_error=rms,
             normalized_rms_error=normalized_rms,
             matched_fraction=len(matches) / len(groups),
-            score=float(len(matches) * np.exp(-0.5 * normalized_rms**2)),
+            score=float(len(families) * np.exp(-0.5 * normalized_rms**2)),
+            hkl_families=families,
         )
         key = (axis, hypothesis.matched_group_indices)
         previous = deduplicated.get(key)
@@ -548,7 +597,7 @@ def _build_phase_hypotheses(
     hypotheses = sorted(
         deduplicated.values(),
         key=lambda hypothesis: (
-            -hypothesis.support_groups,
+            -hypothesis.support_families,
             hypothesis.normalized_rms_error,
             -hypothesis.score,
             hypothesis.phase_index,
@@ -651,7 +700,7 @@ def index_zone_axes(
 
     hypotheses.sort(
         key=lambda hypothesis: (
-            -hypothesis.support_groups,
+            -hypothesis.support_families,
             hypothesis.normalized_rms_error,
             -hypothesis.score,
             hypothesis.phase_index,

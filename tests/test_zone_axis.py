@@ -229,3 +229,20 @@ def test_assignment_preserves_coverage_when_nearest_matches_compete():
     assert len(matches) == 2
     assert len({match.hkl for match in matches}) == 2
     assert all(match.error <= 0.015 for match in matches)
+
+
+def test_orbit_representative_merges_symmetry_equivalents():
+    from crystal_resolver.tools.zone_axis import _orbit_representative
+
+    identity = [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+    swap_hk = [[0, 1, 0], [1, 0, 0], [0, 0, 1]]
+    flip_k = [[1, 0, 0], [0, -1, 0], [0, 0, 1]]
+    ops = [identity, swap_hk, flip_k]
+    family_011 = _orbit_representative((0, 1, 1), ops)
+    # (0-11), (10-1) and Friedel mates belong to the same {011} family.
+    assert _orbit_representative((0, -1, 1), ops) == family_011
+    assert _orbit_representative((1, 0, -1), ops) == family_011
+    assert _orbit_representative((0, -1, -1), ops) == family_011
+    # A different family stays distinct.
+    assert _orbit_representative((1, 1, 1), ops) != family_011
+    assert _orbit_representative((2, 0, 0), ops) == _orbit_representative((0, 2, 0), ops)
