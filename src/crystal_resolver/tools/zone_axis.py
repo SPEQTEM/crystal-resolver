@@ -575,7 +575,7 @@ def _build_phase_hypotheses(
         )
         if (len(refined_matches), -refined_normalized_rms) > (len(matches), -normalized_rms):
             matches, rms, normalized_rms = refined_matches, refined_rms, refined_normalized_rms
-        families = frozenset(family_of[tuple(match.hkl)] for match in matches)
+        families = frozenset(family_of[_canonical_hkl(tuple(match.hkl))] for match in matches)
         hypothesis = ZoneAxisHypothesis(
             phase_index=phase_index,
             phase_label=phase.label,
