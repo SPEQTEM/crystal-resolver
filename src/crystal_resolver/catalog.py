@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 
 from .cluster import FamilyMatcherConfig, _to_pymatgen, candidate_score
 from .cod import is_cod, parse_cod_metadata
+from .tools.prototype import identify_prototype, prototype_label_text
 from .models import CanonicalCandidate, ResolutionResult
 from .resolver import CrystalStructureResolver
 from .search import COD_BASE_URL, OptimadeSearch
@@ -161,10 +162,22 @@ def catalog_summary(result: ResolutionResult) -> dict:
         dois = {m["doi"] for m in members if m["doi"]}
         representative = family.representative
         rep_metadata = inspect_candidate(representative).get("metadata") or {}
+        prototype = None
+        try:
+            proto_result = identify_prototype(_to_pymatgen(representative), symprec=0.01)
+            if proto_result and proto_result.get("match"):
+                prototype = {
+                    "text": prototype_label_text(proto_result),
+                    "label": proto_result["match"]["label"],
+                    "candidates": proto_result["candidates"],
+                }
+        except Exception:
+            prototype = None
         families.append({
             "id": representative.key,
             "formula": representative.record.formula,
             "title": rep_metadata.get("title"),
+            "prototype": prototype,
             "representative": representative.key,
             "member_count": len(members),
             "alias_count": sum(len(m["aliases"]) for m in members),
