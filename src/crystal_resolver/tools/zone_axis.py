@@ -164,8 +164,13 @@ def _point_group_rotations(structure: Structure) -> list[list[list[float]]]:
     try:
         from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
 
-        ops = SpacegroupAnalyzer(structure, symprec=0.05).get_symmetry()
-        matrices = [np.asarray(r, dtype=float).tolist() for r in ops.rotation_matrices]
+        sga = SpacegroupAnalyzer(structure, symprec=0.05)
+        ops = None
+        for attr in ("get_symmetry_operations", "_get_symmetry", "get_symmetry"):
+            if hasattr(sga, attr):
+                ops = getattr(sga, attr)()
+                break
+        matrices = [np.asarray(r, dtype=float).tolist() for r in ops.rotation_matrices] if ops else []
         return matrices or [_IDENTITY_3]
     except Exception:
         return [_IDENTITY_3]
