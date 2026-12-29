@@ -160,9 +160,11 @@ def catalog_summary(result: ResolutionResult) -> dict:
         origins = Counter(m["origin"] for m in members)
         dois = {m["doi"] for m in members if m["doi"]}
         representative = family.representative
+        rep_metadata = inspect_candidate(representative).get("metadata") or {}
         families.append({
             "id": representative.key,
             "formula": representative.record.formula,
+            "title": rep_metadata.get("title"),
             "representative": representative.key,
             "member_count": len(members),
             "alias_count": sum(len(m["aliases"]) for m in members),
