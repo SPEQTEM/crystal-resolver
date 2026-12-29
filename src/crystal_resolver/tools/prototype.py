@@ -60,7 +60,7 @@ def _pearson_symbol(structure, sga) -> str:
         count = len(sga.get_primitive_standard_structure())
         return f"hR{count}"
     count = len(sga.get_conventional_standard_structure())
-    return f"{centering.lower()}{letter}{count}"
+    return f"{letter}{centering}{count}"
 
 
 def identify_prototype(structure, symprec: float = 0.05) -> dict[str, Any] | None:
